@@ -1,0 +1,863 @@
+/// Embedded RFC 8949 CBOR data model (`CborValue`), complete RFC 8949 decoder
+/// (major types 0..7, indefinite-length items, tags `#6.N`, IEEE 754 binary16/32/64),
+/// lightweight encoder, exact numeric representability checks, and JSON-to-CBOR bridge.
+namespace cddl
+
+/// Maximum permitted container nesting depth during CBOR decoding and CDDL processing.
+pub const MAX_DEPTH: u64 = 128
+
+/// Wire width of a decoded CBOR IEEE 754 floating-point value (Major type 7, AI 25/26/27).
+@derive(Copy, Eq, Show)
+pub enum CborFloatWidth {
+    /// IEEE 754 binary16 (half precision, AI 25).
+    F16,
+    /// IEEE 754 binary32 (single precision, AI 26).
+    F32,
+    /// IEEE 754 binary64 (double precision, AI 27).
+    F64,
+}
+
+/// One key-value pair inside a `CborValue.Map`.
+pub struct CborMapEntry {
+    pub key: CborValue,
+    pub value: CborValue,
+}
+
+/// Owned RFC 8949 CBOR data item used for CBOR validation and unified JSON/CBOR matching.
+///
+/// Negative integers (`Nint`) store the raw CBOR major-type-1 argument `arg`, representing
+/// the exact mathematical integer `-1 - arg` over `-18446744073709551616 ..= -1`.
+pub enum CborValue {
+    /// Major type 0: unsigned integer `0 ..= 2^64 - 1`.
+    Uint(u64),
+    /// Major type 1: negative integer `-1 - arg` (`-2^64 ..= -1`).
+    Nint(u64),
+    /// Major type 2: byte string.
+    Bytes(Vec<u8>),
+    /// Major type 3: UTF-8 text string.
+    Text(str),
+    /// Major type 4: array of CBOR items.
+    Array(Vec<CborValue>),
+    /// Major type 5: ordered list of key-value pairs.
+    Map(Vec<CborMapEntry>),
+    /// Major type 6: semantic tag `#6.<tag>(value)`.
+    Tag { pub tag: u64, pub value: Box<CborValue> },
+    /// Major type 7, simple values 20 (`false`) and 21 (`true`).
+    Bool(bool),
+    /// Major type 7, simple value 22 (`null`).
+    Null,
+    /// Major type 7, simple value 23 (`undefined`).
+    Undefined,
+    /// Major type 7, other simple values (`0..=19`, `32..=255`).
+    Simple(u8),
+    /// Major type 7, IEEE 754 floating-point number (AI 25/26/27).
+    Float { pub value: f64, pub width: CborFloatWidth },
+}
+
+impl std.Eq for CborMapEntry {
+    fn eq(a: Self, b: Self) -> bool {
+        a.key == b.key && a.value == b.value
+    }
+}
+
+impl std.Eq for CborValue {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Uint(av) => if b is .Uint(bv) { av == bv } else { false },
+            .Nint(av) => if b is .Nint(bv) { av == bv } else { false },
+            .Bytes(av) => if b is .Bytes(bv) { std.bytes.eq(av.view_of(), bv.view_of()) } else { false },
+            .Text(av) => if b is .Text(bv) { av == bv } else { false },
+            .Array(ai) => {
+                let .Array(bi) = b else { return false }
+                if ai.len() != bi.len() { return false }
+                for i in 0u64..ai.len() {
+                    if ai[i] != bi[i] { return false }
+                }
+                true
+            },
+            .Map(ae) => {
+                let .Map(be) = b else { return false }
+                if ae.len() != be.len() { return false }
+                for i in 0u64..ae.len() {
+                    if ae[i] != be[i] { return false }
+                }
+                true
+            },
+            .Tag { tag: at, value: av } => {
+                let .Tag { tag: bt, value: bv } = b else { return false }
+                at == bt && (av.view() == bv.view())
+            },
+            .Bool(av) => if b is .Bool(bv) { av == bv } else { false },
+            .Null => b is .Null,
+            .Undefined => b is .Undefined,
+            .Simple(av) => if b is .Simple(bv) { av == bv } else { false },
+            .Float { value: av, width: _ } => {
+                let .Float { value: bv, width: _ } = b else { return false }
+                if av.is_nan() && bv.is_nan() { true } else { av == bv }
+            },
+        }
+    }
+}
+
+/// Construct a `CborValue` from a signed 64-bit integer.
+@inline
+@overflow(wrap)
+pub fn CborValue.from_i64(n: i64) -> CborValue {
+    if n >= 0i64 {
+        .Uint(n.to_u64())
+    } else {
+        .Nint(n.to_u64() ^ 0xffff_ffff_ffff_ffffu64)
+    }
+}
+
+/// Construct a tagged `CborValue` (`#6.<tag>(value)`).
+@inline
+pub fn CborValue.tagged(tag: u64, move value: CborValue) -> CborValue {
+    .Tag { tag, value: Box.new(move value) }
+}
+
+/// Major type number (`0..=7`) of a `CborValue`.
+@inline
+pub fn CborValue.major_type(v: CborValue) -> u8 {
+    match v {
+        .Uint(_) => 0u8,
+        .Nint(_) => 1u8,
+        .Bytes(_) => 2u8,
+        .Text(_) => 3u8,
+        .Array(_) => 4u8,
+        .Map(_) => 5u8,
+        .Tag { .. } => 6u8,
+        .Bool(_) | .Null | .Undefined | .Simple(_) | .Float { .. } => 7u8,
+    }
+}
+
+/// Format a `CborValue` concisely for diagnostic error messages.
+pub fn CborValue.describe(v: CborValue) -> str {
+    match v {
+        .Uint(u) => "${u}",
+        .Nint(arg) => format_nint(arg),
+        .Bytes(bs) => "bstr(${bs.len()} bytes)",
+        .Text(s) => "\"${s}\"",
+        .Array(items) => "array(${items.len()} items)",
+        .Map(entries) => "map(${entries.len()} entries)",
+        .Tag { tag, value: _ } => "#6.${tag}(...)",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Null => "null",
+        .Undefined => "undefined",
+        .Simple(s) => "simple(${s})",
+        .Float { value, width: _ } => "${value}",
+    }
+}
+
+/// Format a CBOR negative integer (`-1 - arg`) as exact decimal text, including `-18446744073709551616`.
+pub fn format_nint(arg: u64) -> str {
+    if arg == 0xffff_ffff_ffff_ffffu64 {
+        "-18446744073709551616"
+    } else {
+        let mag: u64 = arg + 1u64
+        "-${mag}"
+    }
+}
+
+// =============================================================================
+// IEEE 754 Binary16 / Binary32 / Binary64 Exact Conversions & Representability
+// =============================================================================
+
+/// Losslessly convert IEEE 754 binary16 bits to `f64` (preserving `-0.0`, subnormals, inf, NaN).
+@inline
+@overflow(wrap)
+pub fn f16_to_f64(bits: u16) -> f64 {
+    let b: u64 = bits.to_u64()
+    let sign: u64 = (b & 0x8000u64) << 48u64
+    let exp: u64 = (b >> 10u64) & 0x1fu64
+    let frac: u64 = b & 0x03ffu64
+    if exp == 0u64 {
+        if frac == 0u64 {
+            return std.f64.from_bits(sign)
+        }
+        let lz: u64 = frac.leading_zeros()
+        let msb: u64 = 63u64 - lz
+        let f64_exp: u64 = 999u64 + msb
+        let f64_frac: u64 = (frac << (52u64 - msb)) & 0x000f_ffff_ffff_ffffu64
+        return std.f64.from_bits(sign | (f64_exp << 52u64) | f64_frac)
+    }
+    if exp == 31u64 {
+        return std.f64.from_bits(sign | 0x7ff0_0000_0000_0000u64 | (frac << 42u64))
+    }
+    std.f64.from_bits(sign | ((exp + 1008u64) << 52u64) | (frac << 42u64))
+}
+
+/// True iff `v` can be represented exactly in IEEE 754 binary16 without loss of precision
+/// (per RFC 8610 §3.3 `float16` value representability).
+@inline
+@overflow(wrap)
+pub fn f64_fits_f16(v: f64) -> bool {
+    let bits: u64 = v.to_bits()
+    let exp: u64 = (bits >> 52u64) & 0x7ffu64
+    let frac: u64 = bits & 0x000f_ffff_ffff_ffffu64
+    if exp == 0x7ffu64 {
+        return true
+    }
+    if exp == 0u64 {
+        return frac == 0u64
+    }
+    if exp >= 1009u64 && exp <= 1038u64 {
+        return (frac & 0x03ff_ffff_ffffu64) == 0u64
+    }
+    if exp >= 999u64 && exp <= 1008u64 {
+        let rshift: u64 = 42u64 + (1009u64 - exp)
+        let sig: u64 = 0x0010_0000_0000_0000u64 | frac
+        let low_mask: u64 = (1u64 << rshift) - 1u64
+        return (sig & low_mask) == 0u64
+    }
+    false
+}
+
+/// True iff `v` can be represented exactly in IEEE 754 binary32 without loss of precision
+/// (per RFC 8610 §3.3 `float32` value representability).
+@inline
+pub fn f64_fits_f32(v: f64) -> bool {
+    if v.is_nan() {
+        return true
+    }
+    let f: f32 = v.to_f32()
+    f.to_f64().to_bits() == v.to_bits()
+}
+
+// =============================================================================
+// Exact Numeric Value Comparison (Uint / Nint / Float)
+// =============================================================================
+
+/// Exact numeric scalar covering CBOR unsigned integers (`0..=2^64-1`), negative integers
+/// (`-2^64..=-1`), and IEEE 754 `f64` floats.
+@derive(Copy, Show)
+pub enum NumVal {
+    Uint(u64),
+    /// Stores `arg = (-v) - 1` (same encoding as CBOR major type 1).
+    Nint(u64),
+    Float(f64),
+}
+
+impl std.Eq for NumVal {
+    fn eq(a: Self, b: Self) -> bool {
+        match num_cmp(a, b) {
+            .Some(ord) => ord is .Equal,
+            .None => false,
+        }
+    }
+}
+
+/// Exact partial ordering across `Uint`, `Nint`, and `Float` (`NaN` returns `.None`).
+pub fn num_cmp(a: NumVal, b: NumVal) -> Option<Ordering> {
+    match a {
+        .Uint(au) => match b {
+            .Uint(bu) => .Some(if au < bu { .Less } else if au > bu { .Greater } else { .Equal }),
+            .Nint(_) => .Some(.Greater),
+            .Float(bf) => cmp_uint_f64(au, bf),
+        },
+        .Nint(aa) => match b {
+            .Uint(_) => .Some(.Less),
+            .Nint(ba) => {
+                // -1 - aa vs -1 - ba  <=>  ba vs aa
+                .Some(if aa > ba { .Less } else if aa < ba { .Greater } else { .Equal })
+            },
+            .Float(bf) => cmp_nint_f64(aa, bf),
+        },
+        .Float(af) => match b {
+            .Uint(bu) => flip_ord(cmp_uint_f64(bu, af)),
+            .Nint(ba) => flip_ord(cmp_nint_f64(ba, af)),
+            .Float(bf) => {
+                if af.is_nan() || bf.is_nan() {
+                    .None
+                } else if af < bf {
+                    .Some(.Less)
+                } else if af > bf {
+                    .Some(.Greater)
+                } else {
+                    .Some(.Equal)
+                }
+            },
+        },
+    }
+}
+
+@inline
+priv fn flip_ord(o: Option<Ordering>) -> Option<Ordering> {
+    match o {
+        .None => .None,
+        .Some(.Less) => .Some(.Greater),
+        .Some(.Greater) => .Some(.Less),
+        .Some(.Equal) => .Some(.Equal),
+    }
+}
+
+/// Exact comparison between `u: u64` and `f: f64` without precision loss at `2^53..2^64`.
+priv fn cmp_uint_f64(u: u64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return .None
+    }
+    if f < 0.0f64 {
+        return .Some(.Greater)
+    }
+    // 2^64 = 18446744073709551616.0 is exact in f64 (0x43f0_0000_0000_0000).
+    if f >= 18446744073709551616.0f64 {
+        return .Some(.Less)
+    }
+    // f is finite in [0.0, 2^64). Extract exact integer floor of f.
+    let truncated: u64 = f.to_u64()
+    if u < truncated {
+        return .Some(.Less)
+    }
+    if u > truncated {
+        return .Some(.Greater)
+    }
+    // u == truncated; check if f has a fractional part (only possible when f < 2^53,
+    // where truncated.to_f64() is exact).
+    let tf: f64 = truncated.to_f64()
+    if f > tf {
+        .Some(.Less)
+    } else if f < tf {
+        .Some(.Greater)
+    } else {
+        .Some(.Equal)
+    }
+}
+
+/// Exact comparison between negative integer `-1 - arg` and `f: f64`.
+priv fn cmp_nint_f64(arg: u64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return .None
+    }
+    if f >= 0.0f64 {
+        return .Some(.Less)
+    }
+    // -2^64 = -18446744073709551616.0 is exact in f64.
+    let neg_f: f64 = -f
+    if arg == 0xffff_ffff_ffff_ffffu64 {
+        // Magnitude is 2^64.
+        if neg_f > 18446744073709551616.0f64 {
+            return .Some(.Greater)
+        }
+        if neg_f < 18446744073709551616.0f64 {
+            return .Some(.Less)
+        }
+        return .Some(.Equal)
+    }
+    let mag: u64 = arg + 1u64
+    // Compare -mag vs -neg_f  <=>  neg_f vs mag
+    flip_ord(cmp_uint_f64(mag, neg_f))
+}
+
+// =============================================================================
+// RFC 8949 CBOR Decoder
+// =============================================================================
+
+@derive(Copy)
+priv struct CborDecoder {
+    priv pos: u64,
+}
+
+/// Decode one complete RFC 8949 CBOR data item from `bytes`, rejecting trailing bytes.
+pub fn decode_cbor(bytes: [u8]) -> CborValue fails { CborDecodeError } {
+    if bytes.len == 0u64 {
+        fail CborDecodeError.new(0u64, .UnexpectedEof, "empty CBOR input")
+    }
+    let dec = CborDecoder { pos: 0u64 }
+    let val = decode_cbor_item(bytes, mut dec, 0u64)?
+    if dec.pos != bytes.len {
+        fail CborDecodeError.new(
+            dec.pos,
+            .TrailingBytes,
+            "trailing bytes after CBOR data item (${bytes.len - dec.pos} extra bytes)",
+        )
+    }
+    val
+}
+
+/// Decode a CBOR sequence (RFC 8742: zero or more concatenated CBOR data items).
+pub fn decode_cbor_sequence(bytes: [u8]) -> Vec<CborValue> fails { CborDecodeError } {
+    let dec = CborDecoder { pos: 0u64 }
+    let out: Vec<CborValue> = Vec.new()
+    while dec.pos < bytes.len {
+        let item = decode_cbor_item(bytes, mut dec, 0u64)?
+        out.push(move item)
+    }
+    out
+}
+
+priv fn read_u8(bytes: [u8], mut dec: CborDecoder) -> u8 fails { CborDecodeError } {
+    if dec.pos >= bytes.len {
+        fail CborDecodeError.new(dec.pos, .UnexpectedEof, "unexpected end of CBOR input")
+    }
+    let b: u8 = bytes[dec.pos]
+    dec.pos += 1u64
+    b
+}
+
+priv fn read_be_u16(bytes: [u8], mut dec: CborDecoder) -> u16 fails { CborDecodeError } {
+    if dec.pos + 2u64 > bytes.len {
+        fail CborDecodeError.new(dec.pos, .UnexpectedEof, "unexpected EOF reading 16-bit CBOR argument")
+    }
+    let b0: u16 = bytes[dec.pos].to_u16()
+    let b1: u16 = bytes[dec.pos + 1u64].to_u16()
+    dec.pos += 2u64
+    (b0 << 8u16) | b1
+}
+
+priv fn read_be_u32(bytes: [u8], mut dec: CborDecoder) -> u32 fails { CborDecodeError } {
+    if dec.pos + 4u64 > bytes.len {
+        fail CborDecodeError.new(dec.pos, .UnexpectedEof, "unexpected EOF reading 32-bit CBOR argument")
+    }
+    let b0: u32 = bytes[dec.pos].to_u32()
+    let b1: u32 = bytes[dec.pos + 1u64].to_u32()
+    let b2: u32 = bytes[dec.pos + 2u64].to_u32()
+    let b3: u32 = bytes[dec.pos + 3u64].to_u32()
+    dec.pos += 4u64
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+priv fn read_be_u64(bytes: [u8], mut dec: CborDecoder) -> u64 fails { CborDecodeError } {
+    if dec.pos + 8u64 > bytes.len {
+        fail CborDecodeError.new(dec.pos, .UnexpectedEof, "unexpected EOF reading 64-bit CBOR argument")
+    }
+    let b0: u64 = bytes[dec.pos].to_u64()
+    let b1: u64 = bytes[dec.pos + 1u64].to_u64()
+    let b2: u64 = bytes[dec.pos + 2u64].to_u64()
+    let b3: u64 = bytes[dec.pos + 3u64].to_u64()
+    let b4: u64 = bytes[dec.pos + 4u64].to_u64()
+    let b5: u64 = bytes[dec.pos + 5u64].to_u64()
+    let b6: u64 = bytes[dec.pos + 6u64].to_u64()
+    let b7: u64 = bytes[dec.pos + 7u64].to_u64()
+    dec.pos += 8u64
+    (b0 << 56u64) | (b1 << 48u64) | (b2 << 40u64) | (b3 << 32u64)
+        | (b4 << 24u64) | (b5 << 16u64) | (b6 << 8u64) | b7
+}
+
+priv fn read_arg(bytes: [u8], mut dec: CborDecoder, ai: u8, start_pos: u64) -> u64 fails { CborDecodeError } {
+    if ai < 24u8 {
+        ai.to_u64()
+    } else if ai == 24u8 {
+        read_u8(bytes, mut dec)?.to_u64()
+    } else if ai == 25u8 {
+        read_be_u16(bytes, mut dec)?.to_u64()
+    } else if ai == 26u8 {
+        read_be_u32(bytes, mut dec)?.to_u64()
+    } else if ai == 27u8 {
+        read_be_u64(bytes, mut dec)?
+    } else {
+        fail CborDecodeError.new(start_pos, .ReservedAdditionalInfo, "reserved CBOR additional info ${ai}")
+    }
+}
+
+priv fn read_exact_bytes(bytes: [u8], mut dec: CborDecoder, n: u64) -> Vec<u8> fails { CborDecodeError } {
+    if n > bytes.len - dec.pos {
+        fail CborDecodeError.new(dec.pos, .UnexpectedEof, "CBOR byte/text length ${n} exceeds remaining input")
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(bytes[dec.pos + i])
+    }
+    dec.pos += n
+    out
+}
+
+priv fn decode_cbor_item(bytes: [u8], mut dec: CborDecoder, depth: u64) -> CborValue fails { CborDecodeError } {
+    if depth >= MAX_DEPTH {
+        fail CborDecodeError.new(dec.pos, .MaxDepthExceeded, "CBOR nesting depth exceeded ${MAX_DEPTH}")
+    }
+    let start_pos: u64 = dec.pos
+    let ib: u8 = read_u8(bytes, mut dec)?
+    let major: u8 = ib >> 5u8
+    let ai: u8 = ib & 0x1fu8
+
+    if major == 0u8 {
+        if ai == 31u8 {
+            fail CborDecodeError.new(start_pos, .InvalidIndefiniteMajor, "indefinite length not valid for major type 0")
+        }
+        let n: u64 = read_arg(bytes, mut dec, ai, start_pos)?
+        return .Uint(n)
+    }
+    if major == 1u8 {
+        if ai == 31u8 {
+            fail CborDecodeError.new(start_pos, .InvalidIndefiniteMajor, "indefinite length not valid for major type 1")
+        }
+        let n: u64 = read_arg(bytes, mut dec, ai, start_pos)?
+        return .Nint(n)
+    }
+    if major == 2u8 {
+        if ai == 31u8 {
+            let acc: Vec<u8> = Vec.new()
+            while true {
+                if dec.pos >= bytes.len {
+                    fail CborDecodeError.new(dec.pos, .UnexpectedEof, "unterminated indefinite-length byte string")
+                }
+                if bytes[dec.pos] == 0xffu8 {
+                    dec.pos += 1u64
+                    break
+                }
+                let chunk_pos: u64 = dec.pos
+                let cb: u8 = read_u8(bytes, mut dec)?
+                let cmaj: u8 = cb >> 5u8
+                let cai: u8 = cb & 0x1fu8
+                if cmaj != 2u8 || cai == 31u8 {
+                    fail CborDecodeError.new(chunk_pos, .InvalidIndefiniteChunk, "invalid chunk inside indefinite byte string")
+                }
+                let clen: u64 = read_arg(bytes, mut dec, cai, chunk_pos)?
+                if clen > bytes.len - dec.pos {
+                    fail CborDecodeError.new(dec.pos, .UnexpectedEof, "truncated indefinite byte string chunk")
+                }
+                for i in 0u64..clen {
+                    acc.push(bytes[dec.pos + i])
+                }
+                dec.pos += clen
+            }
+            return .Bytes(move acc)
+        }
+        let n: u64 = read_arg(bytes, mut dec, ai, start_pos)?
+        let data = read_exact_bytes(bytes, mut dec, n)?
+        return .Bytes(move data)
+    }
+    if major == 3u8 {
+        if ai == 31u8 {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            while true {
+                if dec.pos >= bytes.len {
+                    fail CborDecodeError.new(dec.pos, .UnexpectedEof, "unterminated indefinite-length text string")
+                }
+                if bytes[dec.pos] == 0xffu8 {
+                    dec.pos += 1u64
+                    break
+                }
+                let chunk_pos: u64 = dec.pos
+                let cb: u8 = read_u8(bytes, mut dec)?
+                let cmaj: u8 = cb >> 5u8
+                let cai: u8 = cb & 0x1fu8
+                if cmaj != 3u8 || cai == 31u8 {
+                    fail CborDecodeError.new(chunk_pos, .InvalidIndefiniteChunk, "invalid chunk inside indefinite text string")
+                }
+                let clen: u64 = read_arg(bytes, mut dec, cai, chunk_pos)?
+                if clen > bytes.len - dec.pos {
+                    fail CborDecodeError.new(dec.pos, .UnexpectedEof, "truncated indefinite text string chunk")
+                }
+                // RFC 8949 §3.2.3: each chunk of an indefinite text string must itself be valid UTF-8.
+                let chunk_slice: [u8] = bytes[dec.pos..(dec.pos + clen)]
+                if !std.bytes.is_valid_utf8(chunk_slice) {
+                    fail CborDecodeError.new(dec.pos, .InvalidUtf8, "invalid UTF-8 in indefinite text string chunk")
+                }
+                buf.push_bytes(chunk_slice)
+                dec.pos += clen
+            }
+            let text: str = try { buf.to_str()? } catch {
+                std.Malformed { .. } => fail CborDecodeError.new(start_pos, .InvalidUtf8, "invalid UTF-8 in text string"),
+            }
+            return .Text(move text)
+        }
+        let n: u64 = read_arg(bytes, mut dec, ai, start_pos)?
+        if n > bytes.len - dec.pos {
+            fail CborDecodeError.new(dec.pos, .UnexpectedEof, "CBOR text length ${n} exceeds remaining input")
+        }
+        let slice: [u8] = bytes[dec.pos..(dec.pos + n)]
+        let text: str = try { std.text.from_utf8_slice(slice)? } catch {
+            std.Malformed { .. } => fail CborDecodeError.new(dec.pos, .InvalidUtf8, "invalid UTF-8 in CBOR text string"),
+        }
+        dec.pos += n
+        return .Text(move text)
+    }
+    if major == 4u8 {
+        let items: Vec<CborValue> = Vec.new()
+        if ai == 31u8 {
+            while true {
+                if dec.pos >= bytes.len {
+                    fail CborDecodeError.new(dec.pos, .UnexpectedEof, "unterminated indefinite-length array")
+                }
+                if bytes[dec.pos] == 0xffu8 {
+                    dec.pos += 1u64
+                    break
+                }
+                let elem = decode_cbor_item(bytes, mut dec, depth + 1u64)?
+                items.push(move elem)
+            }
+            return .Array(move items)
+        }
+        let n: u64 = read_arg(bytes, mut dec, ai, start_pos)?
+        if n > bytes.len - dec.pos {
+            fail CborDecodeError.new(start_pos, .UnexpectedEof, "CBOR array length ${n} exceeds remaining bytes")
+        }
+        for _i in 0u64..n {
+            let elem = decode_cbor_item(bytes, mut dec, depth + 1u64)?
+            items.push(move elem)
+        }
+        return .Array(move items)
+    }
+    if major == 5u8 {
+        let entries: Vec<CborMapEntry> = Vec.new()
+        if ai == 31u8 {
+            while true {
+                if dec.pos >= bytes.len {
+                    fail CborDecodeError.new(dec.pos, .UnexpectedEof, "unterminated indefinite-length map")
+                }
+                if bytes[dec.pos] == 0xffu8 {
+                    dec.pos += 1u64
+                    break
+                }
+                let k = decode_cbor_item(bytes, mut dec, depth + 1u64)?
+                let v = decode_cbor_item(bytes, mut dec, depth + 1u64)?
+                entries.push(CborMapEntry { key: move k, value: move v })
+            }
+            return .Map(move entries)
+        }
+        let n: u64 = read_arg(bytes, mut dec, ai, start_pos)?
+        if n > (bytes.len - dec.pos) / 2u64 {
+            fail CborDecodeError.new(start_pos, .UnexpectedEof, "CBOR map length ${n} exceeds remaining bytes")
+        }
+        for _i in 0u64..n {
+            let k = decode_cbor_item(bytes, mut dec, depth + 1u64)?
+            let v = decode_cbor_item(bytes, mut dec, depth + 1u64)?
+            entries.push(CborMapEntry { key: move k, value: move v })
+        }
+        return .Map(move entries)
+    }
+    if major == 6u8 {
+        if ai == 31u8 {
+            fail CborDecodeError.new(start_pos, .InvalidIndefiniteMajor, "indefinite length not valid for major type 6")
+        }
+        let tag_num: u64 = read_arg(bytes, mut dec, ai, start_pos)?
+        let inner = decode_cbor_item(bytes, mut dec, depth + 1u64)?
+        return .Tag { tag: tag_num, value: Box.new(move inner) }
+    }
+    // Major type 7: simple values & floats
+    if ai < 20u8 {
+        return .Simple(ai)
+    }
+    if ai == 20u8 {
+        return .Bool(false)
+    }
+    if ai == 21u8 {
+        return .Bool(true)
+    }
+    if ai == 22u8 {
+        return .Null
+    }
+    if ai == 23u8 {
+        return .Undefined
+    }
+    if ai == 24u8 {
+        let s: u8 = read_u8(bytes, mut dec)?
+        if s < 32u8 {
+            fail CborDecodeError.new(start_pos, .InvalidSimpleValue, "2-byte simple value ${s} must be >= 32")
+        }
+        return .Simple(s)
+    }
+    if ai == 25u8 {
+        let bits: u16 = read_be_u16(bytes, mut dec)?
+        return .Float { value: f16_to_f64(bits), width: .F16 }
+    }
+    if ai == 26u8 {
+        let bits: u32 = read_be_u32(bytes, mut dec)?
+        return .Float { value: std.f32.from_bits(bits).to_f64(), width: .F32 }
+    }
+    if ai == 27u8 {
+        let bits: u64 = read_be_u64(bytes, mut dec)?
+        return .Float { value: std.f64.from_bits(bits), width: .F64 }
+    }
+    if ai == 31u8 {
+        fail CborDecodeError.new(start_pos, .UnexpectedBreak, "unexpected CBOR break code 0xff")
+    }
+    fail CborDecodeError.new(start_pos, .ReservedAdditionalInfo, "reserved CBOR additional info ${ai}")
+}
+
+// =============================================================================
+// Lightweight RFC 8949 CBOR Encoder
+// =============================================================================
+
+/// Encode a `CborValue` to RFC 8949 CBOR bytes.
+pub fn encode_cbor(val: CborValue) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    encode_cbor_into(val, mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Append the RFC 8949 CBOR encoding of `val` into `out`.
+pub fn encode_cbor_into(val: CborValue, mut out: std.bytes.Bytes) {
+    match val {
+        .Uint(n) => put_cbor_head(mut out, 0u8, n),
+        .Nint(arg) => put_cbor_head(mut out, 1u8, arg),
+        .Bytes(bs) => {
+            put_cbor_head(mut out, 2u8, bs.len())
+            out.push_bytes(bs.view_of())
+        },
+        .Text(s) => {
+            put_cbor_head(mut out, 3u8, s.len())
+            out.push_str(s)
+        },
+        .Array(items) => {
+            put_cbor_head(mut out, 4u8, items.len())
+            for i in 0u64..items.len() {
+                encode_cbor_into(items[i], mut out)
+            }
+        },
+        .Map(entries) => {
+            put_cbor_head(mut out, 5u8, entries.len())
+            for i in 0u64..entries.len() {
+                encode_cbor_into(entries[i].key, mut out)
+                encode_cbor_into(entries[i].value, mut out)
+            }
+        },
+        .Tag { tag, value } => {
+            put_cbor_head(mut out, 6u8, tag)
+            encode_cbor_into(value.view(), mut out)
+        },
+        .Bool(b) => out.push_byte(if b { 0xf5u8 } else { 0xf4u8 }),
+        .Null => out.push_byte(0xf6u8),
+        .Undefined => out.push_byte(0xf7u8),
+        .Simple(s) => {
+            if s < 24u8 {
+                out.push_byte(0xe0u8 | s)
+            } else {
+                out.push_byte(0xf8u8)
+                out.push_byte(s)
+            }
+        },
+        .Float { value, width } => match width {
+            .F16 => {
+                out.push_byte(0xfbu8)
+                out.push_u64_be(value.to_bits())
+            },
+            .F32 => {
+                out.push_byte(0xfau8)
+                out.push_u32_be(value.to_f32().to_bits())
+            },
+            .F64 => {
+                out.push_byte(0xfbu8)
+                out.push_u64_be(value.to_bits())
+            },
+        },
+    }
+}
+
+priv fn put_cbor_head(mut out: std.bytes.Bytes, major: u8, arg: u64) {
+    let prefix: u8 = major << 5u8
+    if arg < 24u64 {
+        out.push_byte(prefix | arg.to_u8())
+    } else if arg <= 0xffu64 {
+        out.push_byte(prefix | 24u8)
+        out.push_byte(arg.to_u8())
+    } else if arg <= 0xffffu64 {
+        out.push_byte(prefix | 25u8)
+        out.push_u16_be(arg.to_u16())
+    } else if arg <= 0xffff_ffffu64 {
+        out.push_byte(prefix | 26u8)
+        out.push_u32_be(arg.to_u32())
+    } else {
+        out.push_byte(prefix | 27u8)
+        out.push_u64_be(arg)
+    }
+}
+
+// =============================================================================
+// JSON (`std.json.Value`) -> `CborValue` Conversion
+// =============================================================================
+
+/// Convert a parsed `std.json.Value` into the unified `CborValue` representation,
+/// preserving exact JSON integer vs float distinction (`0` -> `Uint(0)`, `-1` -> `Nint(0)`,
+/// `0.5`/`1.0`/`1e5` -> `Float`).
+pub fn CborValue.from_json(v: std.json.Value) -> CborValue fails { ValidationError } {
+    from_json_depth(v, 0u64)?
+}
+
+priv fn from_json_depth(v: std.json.Value, depth: u64) -> CborValue fails { ValidationError } {
+    if depth >= MAX_DEPTH {
+        fail ValidationError.new("$", "", .MaxDepthExceeded, "JSON nesting depth exceeded ${MAX_DEPTH}")
+    }
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Str { value } => .Text(value.clone()),
+        .Number { value } => parse_json_number_to_cbor(value.text)?,
+        .List { items } => {
+            let n: u64 = items.len()
+            let out: Vec<CborValue> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let item = from_json_depth(items.get(i), depth + 1u64)?
+                out.push(move item)
+            }
+            .Array(move out)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let entries: Vec<CborMapEntry> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let k: str = keys.get(i).clone()
+                let cv = from_json_depth(values.get(i), depth + 1u64)?
+                entries.push(CborMapEntry { key: .Text(move k), value: move cv })
+            }
+            .Map(move entries)
+        },
+    }
+}
+
+priv fn parse_json_number_to_cbor(text: str) -> CborValue fails { ValidationError } {
+    let bytes: [u8] = text
+    let has_float_syntax: bool = for i in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_float_syntax {
+        if bytes.len > 0u64 && bytes[0] == '-' {
+            // `-0` in JSON is treated as float `-0.0` (matching serde_json/RFC 8610)
+            if text == "-0" {
+                return .Float { value: -0.0f64, width: .F64 }
+            }
+            // Parse magnitude after '-' to support full CBOR Nint range (-1..-2^64).
+            let mag_opt: Option<u64> = parse_decimal_u64(bytes, 1u64, bytes.len)
+            match mag_opt {
+                .Some(mag) if mag > 0u64 => return .Nint(mag - 1u64),
+                _ => {
+                    // Check exact -2^64 = -18446744073709551616
+                    if text == "-18446744073709551616" {
+                        return .Nint(0xffff_ffff_ffff_ffffu64)
+                    }
+                },
+            }
+        } else {
+            let u_opt: Option<u64> = parse_decimal_u64(bytes, 0u64, bytes.len)
+            if u_opt is .Some(u) {
+                return .Uint(u)
+            }
+        }
+    }
+    let f: f64 = try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => fail ValidationError.new("$", "", .JsonParseError, "invalid JSON number '${text}'"),
+    }
+    if !std.f64.is_finite(f) {
+        fail ValidationError.new("$", "", .JsonParseError, "non-finite JSON number '${text}'")
+    }
+    .Float { value: f, width: .F64 }
+}
+
+/// Parse an unsigned decimal integer from `bytes[start..end]` with overflow check.
+pub fn parse_decimal_u64(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b: u8 = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > 1844674407370955161u64 {
+            return .None
+        }
+        if acc == 1844674407370955161u64 && d > 5u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}

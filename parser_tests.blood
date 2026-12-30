@@ -1,0 +1,476 @@
+/// Comprehensive lexer, parser, canonical formatter, and RFC 8610 fixture tests.
+namespace cddl
+
+priv fn assert_parses(src: str) {
+    let res: Result<Cddl, CddlError> = try {
+        Result.Ok(parse(src)?)
+    } catch {
+        CddlError { line, col, byte_offset, kind, message } => {
+            Result.Err(CddlError { line, col, byte_offset, kind, message })
+        },
+    }
+    assert res.is_ok()
+}
+
+priv fn assert_parse_err(src: str, expected_kind: CddlErrorKind) {
+    let got: Option<CddlErrorKind> = try {
+        let _ = parse(src)?
+        .None
+    } catch {
+        CddlError { kind, .. } => .Some(kind),
+    }
+    assert got == .Some(expected_kind)
+}
+
+priv fn assert_roundtrip(src: str) {
+    let doc1 = try { parse(src)? } catch { CddlError { .. } => { assert false; return } }
+    let fmt1: str = format_cddl(doc1)
+    let doc2 = try { parse(fmt1)? } catch { CddlError { .. } => { assert false; return } }
+    let fmt2: str = format_cddl(doc2)
+    assert fmt1 == fmt2
+}
+
+test "parse_rfc8610_reputon_fixture" {
+    let src: str = """
+reputation-object = { reputation-context, reputon-list }
+reputation-context = ( application: text )
+reputon-list = ( reputons: reputon-array )
+reputon-array = [ * reputon ]
+reputon = {
+    rater-value,
+    assertion-value,
+    rated-value,
+    rating-value,
+    ? conf-value,
+    ? normal-value,
+    ? sample-value,
+    ? gen-value,
+    ? expire-value,
+    * ext-value
+}
+rater-value = ( rater: text )
+assertion-value = ( assertion: text )
+rated-value = ( rated: text )
+rating-value = ( rating: float16 )
+conf-value = ( confidence: float16 )
+normal-value = ( normal-rating: float16 )
+sample-value = ( sample-size: uint )
+gen-value = ( generated: uint )
+expire-value = ( expires: uint )
+ext-value = ( text => any )
+"""
+    let doc = parse(src)?
+    assert doc.rules.len() == 15u64
+    assert doc.rules[0].name == "reputation-object"
+    assert doc.rules[1].kind is .Group(_)
+    assert_roundtrip(src)
+}
+
+test "parse_rfc8610_socketplug_personal_data" {
+    let src: str = r#"PersonalData = {
+    ? displayName: tstr,
+    NameComponents,
+    ? age: uint,
+    * $$personaldata-extensions
+}
+NameComponents = ( ? firstName: tstr, ? familyName: tstr )
+; Extension plugs
+$$personaldata-extensions //= ( favorite-salsa: tstr, )
+$$personaldata-extensions //= ( shoesize: uint, )"#
+    let doc = parse(src)?
+    assert doc.rules.len() == 4u64
+    assert doc.rules[2].socket is .Group
+    assert doc.rules[2].assign is .GroupChoiceAlt
+    assert doc.rules[3].socket is .Group
+    assert_roundtrip(src)
+}
+
+test "parse_tricky_rule_classification_and_complex_member_keys" {
+    let src: str = """
+; These all become type rules.
+a = ( b )
+b = ( c )
+c = d
+d = tstr
+
+; These all become group rules.
+e = ( f )
+f = ( g )
+g = h
+h = ()
+
+; Range-typed memberkey and array-typed memberkey with internal control op.
+ranged_keys = {? 0 : [* int], * 3 .. 255 => [* int]}
+arr_keys = { + [tag : k_tag, index : uint .size 4] => [ data : payload ] }
+k_tag = uint
+payload = any
+"""
+    let doc = parse(src)?
+    assert doc.rules.len() == 12u64
+    // a, b, c, d are Type rules
+    assert doc.rules[0].kind is .Type(_)
+    assert doc.rules[1].kind is .Type(_)
+    assert doc.rules[2].kind is .Type(_)
+    assert doc.rules[3].kind is .Type(_)
+    // e, f, g, h are Group rules (transitively classified!)
+    assert doc.rules[4].kind is .Group(_)
+    assert doc.rules[5].kind is .Group(_)
+    assert doc.rules[6].kind is .Group(_)
+    assert doc.rules[7].kind is .Group(_)
+    assert_roundtrip(src)
+}
+
+test "parse_precedence_type_choice_vs_group_choice" {
+    let src: str = """
+t = [ group1 ]
+group1 = ( a / b // c / d )
+a = 1
+b = 2
+c = 3
+d = 4
+"""
+    let doc = parse(src)?
+    assert doc.rules.len() == 6u64
+    let .Group(ge) = doc.rules[1].kind else { assert false; return }
+    let .InlineGroup(g) = ge.kind else { assert false; return }
+    assert g.choices.len() == 2u64
+    assert g.choices[0].entries.len() == 1u64
+    assert g.choices[1].entries.len() == 1u64
+    assert_roundtrip(src)
+}
+
+test "parse_diddoc_no_commas_and_at_ident_and_pcre" {
+    let src: str = r#"DID-document = {
+  ? @context : uri
+  id : did
+  ? publicKey : [* publicKey ]
+  ? authentication :  [ *did // *publicKey // *tstr ]
+  ? service : [ + service  ]
+  ? controller : did / [ *did ]
+  ? created : time
+  ? updated : time
+  proof :  any
+}
+publicKey = {
+  id : did
+  type : text
+  controller : uri
+}
+did = tstr .pcre "^did\\:(?<method-name>[a-z0-9]{2,})\\:(?<method-specific-id>[A-Za-z0-9\\.\\-\\:\\_]+)"
+service = {
+  id : did
+  type : text
+  serviceEndpoint : uri
+  ? description : text
+  * tstr => any
+}"#
+    let doc = parse(src)?
+    assert doc.rules.len() == 4u64
+    assert_roundtrip(src)
+}
+
+test "parse_coswid_and_byron_excerpts" {
+    let coswid: str = r#"concise-swid-tag = {
+    global-attributes,
+    tag-id => text / bstr .size 16,
+    tag-version => integer,
+    ? corpus => bool,
+    software-name => text,
+    ? version-scheme => $version-scheme,
+    ? ( ( payload => payload-entry ) // ( evidence => evidence-entry ) ),
+    * $$coswid-extension
+}
+label = text / int
+$version-scheme /= multipartnumeric
+$version-scheme /= uint / text
+any-attribute = ( label => text / int / [ 2* text ] / [ 2* int ] )
+global-attributes = ( ? lang => text, * any-attribute )
+payload-entry = { global-attributes, * $$payload-extension }
+evidence-entry = { global-attributes, ? date => time, * $$evidence-extension }
+tag-id = 0
+tag-version = 1
+corpus = 2
+software-name = 3
+version-scheme = 4
+payload = 5
+evidence = 6
+lang = 7
+date = 8
+multipartnumeric = 1"#
+    assert_parses(coswid)
+    assert_roundtrip(coswid)
+
+    let byron: str = """
+block = [ 0, ebblock ] / [ 1, mainblock ]
+mainblock = [ "header": blockhead, "body": bytes, "extra": [ attributes ] ]
+ebblock = [ "header": blockhead, "body": [ + hash ], extra: [ attributes ] ]
+blockhead = [ u32, hash ]
+u8 = uint .lt 256
+u32 = uint .size 4
+hash = bytes .size 32
+attributes = { * any => any }
+addrtype = &( "PubKey": 0, "Script": 1, "Redeem": 2 ) / (uint .gt 2)
+address = [ #6.24(bytes .cbor ([ hash, { ? 0: bytes }, addrtype ])), uint ]
+"""
+    assert_parses(byron)
+    assert_roundtrip(byron)
+}
+
+test "parse_member_key_forms_and_cuts" {
+    let doc = parse("a = { 0 => uint, 1 ^ => int, 2: text, b: bool }")?
+    let .Type(te) = doc.rules[0].kind else { assert false; return }
+    let .Map(g) = te.choices[0].target else { assert false; return }
+    let entries = g.choices[0].entries
+    assert entries.len() == 4u64
+    // 0 => uint (Type1, is_cut = false)
+    let .Member { key: k0, value: _ } = entries[0].kind else { assert false; return }
+    assert k0 is .Type1 { key_type: _, is_cut: false }
+    // 1 ^ => int (Type1, is_cut = true)
+    let .Member { key: k1, value: _ } = entries[1].kind else { assert false; return }
+    assert k1 is .Type1 { key_type: _, is_cut: true }
+    // 2: text (Value, implies cut)
+    let .Member { key: k2, value: _ } = entries[2].kind else { assert false; return }
+    assert k2 is .Value(.Uint(2u64))
+    assert k2.is_cut()
+    // b: bool (Bareword, implies cut)
+    let .Member { key: k3, value: _ } = entries[3].kind else { assert false; return }
+    assert k3 is .Bareword("b")
+    assert k3.is_cut()
+}
+
+test "parse_dollar_identifier_vs_socket_classification" {
+    let doc = parse(r#"$.start.$ = int
+$tsock /= text
+$$gsock //= (k: int)"#)?
+    assert doc.rules.len() == 3u64
+    assert doc.rules[0].name == r"$.start.$"
+    assert doc.rules[0].socket is .None
+    assert doc.rules[1].name == r"$tsock"
+    assert doc.rules[1].socket is .Type
+    assert doc.rules[2].name == r"$$gsock"
+    assert doc.rules[2].socket is .Group
+}
+
+test "parse_all_control_operators_rfc8610_and_rfc9165" {
+    let src: str = """
+c_size = uint .size 4
+c_bits = uint .bits (0..7)
+c_regexp = tstr .regexp "[a-z]+"
+c_pcre = tstr .pcre "^[a-z]+$"
+c_iregexp = tstr .iregexp "[0-9]{4}"
+c_cbor = bstr .cbor [uint, tstr]
+c_cborseq = bstr .cborseq [* uint]
+c_within = int .within uint
+c_and = int .and uint
+c_lt = int .lt 100
+c_le = int .le 100
+c_gt = int .gt 0
+c_ge = int .ge 0
+c_eq = int .eq 42
+c_ne = int .ne 0
+c_default = int .default 0
+c_plus = 10 .plus 20
+c_cat = "hello " .cat "world"
+c_det = "  a" .det "  b"
+c_abnf = tstr .abnf "DIGIT"
+c_feature = tstr .feature "v2"
+c_hex = tstr .hex (bstr .size 4)
+c_b64u = tstr .b64u bstr
+c_json = tstr .json { a: int }
+"""
+    let doc = parse(src)?
+    assert doc.rules.len() == 24u64
+    assert_roundtrip(src)
+}
+
+test "parse_radix_numbers_and_hexfloats_and_byte_strings" {
+    let src: str = """
+r1 = 0x10
+r2 = 0Xff
+r3 = 0b1010
+r4 = 0B1111
+r5 = -0x10
+r6 = -0b101
+r7 = 0x1.8p+1
+r8 = -0x1.0p-2
+r9 = 1.5e10
+r10 = 1e-3
+r11 = 18446744073709551615
+r12 = -18446744073709551616
+b1 = 'hello\\nworld'
+b2 = h'AA 00 FF'
+b3 = h'4342 ; comment with 4F52\n4F52'
+b4 = b64'- _8 ='
+b5 = b64'Ej ; note\nRWeA'
+b6 = h"deadbeef"
+t1 = "hello \\u0041 \\u{e9} \\u{1f600} \\uD83D\\uDE00"
+"""
+    let doc = parse(src)?
+    assert doc.rules.len() == 19u64
+
+    // Check canonical byte string formatting
+    let f_hex = format_cddl(parse("m = h'AA 00 FF'")?)
+    assert f_hex == "m = h'aa00ff'"
+    let f_hex_cmt = format_cddl(parse("m = h'4342 ; comment 00\n4F52'")?)
+    assert f_hex_cmt == "m = h'43424f52'"
+    let f_b64 = format_cddl(parse("m = b64'+/8='")?)
+    assert f_b64 == "m = b64'-_8'"
+    let f_b64_cmt = format_cddl(parse("m = b64'Ej ; note\nRWeA'")?)
+    assert f_b64_cmt == "m = b64'EjRWeA'"
+    assert_roundtrip(src)
+}
+
+test "parse_tags_generics_and_unwrap" {
+    let src: str = """
+t_any = #
+t_major = #0.0x18
+t_tag = #6.32(tstr)
+t_tag_hex = #6.0x20(tstr)
+t_tag_any = #6(any)
+t_tag_type = #6.<10..20>(tstr)
+t_simple = #7.0x20
+map<K, V> = { * K => V }
+my_map = map<text, int>
+wrapped = { ~my_map, extra: bool }
+"""
+    let doc = parse(src)?
+    assert doc.rules.len() == 10u64
+    assert_roundtrip(src)
+}
+
+test "parse_duplicate_and_conflicting_rules_rejected_with_exact_location" {
+    assert_parse_err("a = int\na = text", .DuplicateRule)
+    assert_parse_err("a /= text\na = bool", .DuplicateRule)
+    assert_parse_err("a /= text\na = text", .DuplicateRule)
+    assert_parse_err("g //= (k: int)\ng = (j: int)", .DuplicateRule)
+    assert_parse_err(r#"$$foo //= (k: int)
+$$foo = (j: int)"#, .DuplicateRule)
+    assert_parse_err("t /= int\nt = (j: int)", .DuplicateRule)
+    assert_parse_err("g //= (k: int)\ng = tstr", .DuplicateRule)
+    assert_parse_err("t /= int\nt //= (k: int)", .DuplicateRule)
+    assert_parse_err("g //= (k: int)\ng /= int", .DuplicateRule)
+
+    // Verify offending rule carries line 3, col 1 (not 1:1!)
+    let err_opt: Option<CddlError> = try {
+        let _ = parse("a = int\nb = tstr\na = bool")?
+        .None
+    } catch {
+        CddlError { line, col, byte_offset, kind, message } => {
+            .Some(CddlError { line, col, byte_offset, kind, message })
+        },
+    }
+    let .Some(err) = err_opt else { assert false; return }
+    assert err.kind is .DuplicateRule
+    assert err.line == 3u64
+    assert err.col == 1u64
+}
+
+test "parse_syntax_errors_and_max_depth" {
+    assert_parse_err("a = \"unterminated", .UnterminatedString)
+    assert_parse_err("a = 'unterminated", .UnterminatedByteString)
+    assert_parse_err("a = h'abc'", .InvalidByteString)
+    assert_parse_err("a = h'zz'", .InvalidByteString)
+    assert_parse_err("a = b64'!!!'", .InvalidByteString)
+    assert_parse_err("a = 0x1.8", .InvalidNumber)
+    assert_parse_err("a = tstr .unknownctrl 1", .InvalidControlOperator)
+    assert_parse_err("a = #9.0", .InvalidTag)
+    assert_parse_err("a = \"\\uD800\"", .InvalidEscape)
+    assert_parse_err("a = \"\\u{110000}\"", .InvalidEscape)
+    assert_parse_err("a = { k: int", .UnexpectedToken)
+
+    // Exceeding MAX_DEPTH (128) must fail cleanly with MaxDepthExceeded
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("a = ")
+    for _i in 0u64..140u64 {
+        deep.push_byte('[')
+    }
+    deep.push_str("int")
+    for _i in 0u64..140u64 {
+        deep.push_byte(']')
+    }
+    let deep_src: str = std.text.from_utf8_lossy(deep.view_of())
+    assert_parse_err(deep_src, .MaxDepthExceeded)
+}
+
+test "parse_cardano_shelley_real_world_schema" {
+    let shelley: str = r#"block =
+  [ header
+  , transaction_bodies         : [* transaction_body]
+  , transaction_witness_sets   : [* transaction_witness_set]
+  , transaction_metadata_set   : { * transaction_index => transaction_metadata }
+  ]
+transaction_index = uint
+header = [ header_body, body_signature : $kes_signature ]
+header_body =
+  [ block_number     : uint
+  , slot             : uint
+  , prev_hash        : $hash32 / null
+  , operational_cert
+  , protocol_version
+  ]
+operational_cert = ( hot_vkey : $kes_vkey, sequence_number : uint, kes_period : uint, sigma : $signature )
+protocol_version = (uint, uint)
+transaction_body =
+  { 0 : set<transaction_input>
+  , 1 : [* transaction_output]
+  , 2 : coin
+  , 3 : uint
+  , ? 4 : [* certificate]
+  }
+transaction_input = [ transaction_id : $hash32, index : uint ]
+transaction_output = [ bytes, amount : coin ]
+certificate = [ stake_registration // stake_deregistration ]
+stake_registration = (0, stake_credential)
+stake_deregistration = (1, stake_credential)
+stake_credential = [ 0, $hash28 // 1, $hash28 ]
+transaction_witness_set = { ?0 => [* vkeywitness], ?1 => [* multisig_script] }
+vkeywitness = [ $vkey, $signature ]
+multisig_script =
+  [ (0, $hash28)
+  // (1, [ * multisig_script ])
+  // (2, [ * multisig_script ])
+  // (3, n: uint, [ * multisig_script ])
+  ]
+transaction_metadatum =
+    { * transaction_metadatum => transaction_metadatum }
+  / [ * transaction_metadatum ]
+  / int
+  / bytes .size (0..64)
+  / text .size (0..64)
+transaction_metadata = { * uint => transaction_metadatum }
+coin = uint
+set<a> = [ * a ]
+$hash28 /= bytes .size 28
+$hash32 /= bytes .size 32
+$vkey /= bytes .size 32
+$kes_vkey /= bytes .size 32
+$signature /= bytes .size 64
+$kes_signature /= bytes .size 448
+$nonce /= [ 0 // 1, bytes .size 32 ]"#
+    let doc = parse(shelley)?
+    assert doc.rules.len() == 27u64
+    assert_roundtrip(shelley)
+
+    // Validate real recursive multisig_script & transaction_metadatum against the compiled Shelley schema!
+    let compiled = compile(shelley)?
+    // multisig_script: [3, 2, [[0, h28], [0, h28]]]
+    let h28: Vec<u8> = Vec.filled(28u64, 0xabu8)
+    let leaf1 = CborValue.Array([CborValue.Uint(0u64), CborValue.Bytes(h28.clone())])
+    let leaf2 = CborValue.Array([CborValue.Uint(0u64), CborValue.Bytes(move h28)])
+    let script = CborValue.Array([
+        CborValue.Uint(3u64),
+        CborValue.Uint(2u64),
+        CborValue.Array([move leaf1, move leaf2]),
+    ])
+    compiled.validate_cbor_value_rule("multisig_script", script)?
+
+    // transaction_metadatum: { 1: ["ok", -5, h'0102'] }
+    let meta_val = CborValue.Array([
+        CborValue.Text("ok"),
+        CborValue.from_i64(-5i64),
+        CborValue.Bytes([1u8, 2u8]),
+    ])
+    let meta_entries: Vec<CborMapEntry> = Vec.new()
+    meta_entries.push(CborMapEntry { key: CborValue.Uint(1u64), value: move meta_val })
+    compiled.validate_cbor_value_rule("transaction_metadata", CborValue.Map(move meta_entries))?
+}

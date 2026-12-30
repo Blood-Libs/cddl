@@ -1,0 +1,511 @@
+/// Complete RFC 8610 Appendix D Standard Prelude types and format validators
+/// (`tdate`, `time`, `uri`, `b64url`, `b64legacy`, `regexp`, `float16/32/64`, `biguint`, etc.).
+namespace cddl
+
+/// Validation target domain (JSON vs CBOR).
+@derive(Copy, Eq, Show)
+pub enum ValidationMode {
+    /// RFC 8259 JSON data model (tagged prelude types match their untagged JSON representation).
+    Json,
+    /// RFC 8949 CBOR data model (tags `#6.N`, `bstr`, `undefined`, simple values enforced strictly).
+    Cbor,
+}
+
+/// All RFC 8610 Appendix D standard prelude type definitions.
+@derive(Copy, Eq, Show)
+pub enum PreludeType {
+    Any,
+    Uint,
+    Nint,
+    Int,
+    Bstr,
+    Tstr,
+    Tdate,
+    Time,
+    Number,
+    Biguint,
+    Bignint,
+    Bigint,
+    Integer,
+    Unsigned,
+    Decfrac,
+    Bigfloat,
+    Eb64url,
+    Eb64legacy,
+    Eb16,
+    EncodedCbor,
+    Uri,
+    B64url,
+    B64legacy,
+    Regexp,
+    MimeMessage,
+    CborAny,
+    Float16,
+    Float32,
+    Float64,
+    Float1632,
+    Float3264,
+    Float,
+    False,
+    True,
+    Bool,
+    Nil,
+    Undefined,
+}
+
+/// Look up an identifier in the RFC 8610 Appendix D Standard Prelude.
+pub fn PreludeType.from_name(name: str) -> Option<PreludeType> {
+    if name == "any" { .Some(.Any) }
+    else if name == "uint" { .Some(.Uint) }
+    else if name == "nint" { .Some(.Nint) }
+    else if name == "int" { .Some(.Int) }
+    else if name == "bstr" || name == "bytes" { .Some(.Bstr) }
+    else if name == "tstr" || name == "text" { .Some(.Tstr) }
+    else if name == "tdate" { .Some(.Tdate) }
+    else if name == "time" { .Some(.Time) }
+    else if name == "number" { .Some(.Number) }
+    else if name == "biguint" { .Some(.Biguint) }
+    else if name == "bignint" { .Some(.Bignint) }
+    else if name == "bigint" { .Some(.Bigint) }
+    else if name == "integer" { .Some(.Integer) }
+    else if name == "unsigned" { .Some(.Unsigned) }
+    else if name == "decfrac" { .Some(.Decfrac) }
+    else if name == "bigfloat" { .Some(.Bigfloat) }
+    else if name == "eb64url" { .Some(.Eb64url) }
+    else if name == "eb64legacy" { .Some(.Eb64legacy) }
+    else if name == "eb16" { .Some(.Eb16) }
+    else if name == "encoded-cbor" { .Some(.EncodedCbor) }
+    else if name == "uri" { .Some(.Uri) }
+    else if name == "b64url" { .Some(.B64url) }
+    else if name == "b64legacy" { .Some(.B64legacy) }
+    else if name == "regexp" { .Some(.Regexp) }
+    else if name == "mime-message" { .Some(.MimeMessage) }
+    else if name == "cbor-any" { .Some(.CborAny) }
+    else if name == "float16" { .Some(.Float16) }
+    else if name == "float32" { .Some(.Float32) }
+    else if name == "float64" { .Some(.Float64) }
+    else if name == "float16-32" { .Some(.Float1632) }
+    else if name == "float32-64" { .Some(.Float3264) }
+    else if name == "float" { .Some(.Float) }
+    else if name == "false" { .Some(.False) }
+    else if name == "true" { .Some(.True) }
+    else if name == "bool" { .Some(.Bool) }
+    else if name == "nil" || name == "null" { .Some(.Nil) }
+    else if name == "undefined" { .Some(.Undefined) }
+    else { .None }
+}
+
+/// Canonical name of a `PreludeType`.
+pub fn PreludeType.as_str(pt: PreludeType) -> str {
+    match pt {
+        .Any => "any",
+        .Uint => "uint",
+        .Nint => "nint",
+        .Int => "int",
+        .Bstr => "bstr",
+        .Tstr => "tstr",
+        .Tdate => "tdate",
+        .Time => "time",
+        .Number => "number",
+        .Biguint => "biguint",
+        .Bignint => "bignint",
+        .Bigint => "bigint",
+        .Integer => "integer",
+        .Unsigned => "unsigned",
+        .Decfrac => "decfrac",
+        .Bigfloat => "bigfloat",
+        .Eb64url => "eb64url",
+        .Eb64legacy => "eb64legacy",
+        .Eb16 => "eb16",
+        .EncodedCbor => "encoded-cbor",
+        .Uri => "uri",
+        .B64url => "b64url",
+        .B64legacy => "b64legacy",
+        .Regexp => "regexp",
+        .MimeMessage => "mime-message",
+        .CborAny => "cbor-any",
+        .Float16 => "float16",
+        .Float32 => "float32",
+        .Float64 => "float64",
+        .Float1632 => "float16-32",
+        .Float3264 => "float32-64",
+        .Float => "float",
+        .False => "false",
+        .True => "true",
+        .Bool => "bool",
+        .Nil => "nil",
+        .Undefined => "undefined",
+    }
+}
+
+/// Validate `val` against a standard RFC 8610 prelude type in `mode`.
+pub fn match_prelude(pt: PreludeType, val: CborValue, mode: ValidationMode) -> bool {
+    match pt {
+        .Any => true,
+        .Uint => val is .Uint(_),
+        .Nint => val is .Nint(_),
+        .Int => val is .Uint(_) | .Nint(_),
+        .Bstr => val is .Bytes(_),
+        .Tstr => val is .Text(_),
+        .Number => val is .Uint(_) | .Nint(_) | .Float { .. },
+        .False => if val is .Bool(b) { !b } else { false },
+        .True => if val is .Bool(b) { b } else { false },
+        .Bool => val is .Bool(_),
+        .Nil => val is .Null,
+        .Undefined => val is .Undefined,
+        .Float16 => match val {
+            .Float { value, width: _ } => f64_fits_f16(value),
+            _ => false,
+        },
+        .Float32 | .Float1632 => match val {
+            .Float { value, width: _ } => f64_fits_f32(value),
+            _ => false,
+        },
+        .Float64 | .Float3264 | .Float => val is .Float { .. },
+        .Tdate => match mode {
+            .Json => match val {
+                .Text(s) => is_valid_rfc3339_tdate(s),
+                _ => false,
+            },
+            .Cbor => match val {
+                .Tag { tag, value } if tag == 0u64 => match value.view() {
+                    .Text(s) => is_valid_rfc3339_tdate(s),
+                    _ => false,
+                },
+                _ => false,
+            },
+        },
+        .Time => match mode {
+            .Json => val is .Uint(_) | .Nint(_) | .Float { .. },
+            .Cbor => match val {
+                .Tag { tag, value } if tag == 1u64 => value.view() is .Uint(_) | .Nint(_) | .Float { .. },
+                _ => false,
+            },
+        },
+        .Biguint => match val {
+            .Tag { tag, value } if tag == 2u64 => value.view() is .Bytes(_),
+            _ => false,
+        },
+        .Bignint => match val {
+            .Tag { tag, value } if tag == 3u64 => value.view() is .Bytes(_),
+            _ => false,
+        },
+        .Bigint => match val {
+            .Tag { tag, value } if tag == 2u64 || tag == 3u64 => value.view() is .Bytes(_),
+            _ => false,
+        },
+        .Integer => match val {
+            .Uint(_) | .Nint(_) => true,
+            .Tag { tag, value } if tag == 2u64 || tag == 3u64 => value.view() is .Bytes(_),
+            _ => false,
+        },
+        .Unsigned => match val {
+            .Uint(_) => true,
+            .Tag { tag, value } if tag == 2u64 => value.view() is .Bytes(_),
+            _ => false,
+        },
+        .Decfrac => match val {
+            .Tag { tag, value } if tag == 4u64 => is_exp_mantissa_pair(value.view()),
+            _ => false,
+        },
+        .Bigfloat => match val {
+            .Tag { tag, value } if tag == 5u64 => is_exp_mantissa_pair(value.view()),
+            _ => false,
+        },
+        .Eb64url => match val {
+            .Tag { tag, value: _ } => tag == 21u64,
+            _ => false,
+        },
+        .Eb64legacy => match val {
+            .Tag { tag, value: _ } => tag == 22u64,
+            _ => false,
+        },
+        .Eb16 => match val {
+            .Tag { tag, value: _ } => tag == 23u64,
+            _ => false,
+        },
+        .EncodedCbor => match val {
+            .Tag { tag, value } if tag == 24u64 => match value.view() {
+                .Bytes(raw) => try {
+                    let _ = decode_cbor(raw.view_of())?
+                    true
+                } catch {
+                    CborDecodeError { .. } => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        },
+        .Uri => match mode {
+            .Json => match val {
+                .Text(s) => is_valid_uri(s),
+                _ => false,
+            },
+            .Cbor => match val {
+                .Tag { tag, value } if tag == 32u64 => match value.view() {
+                    .Text(s) => is_valid_uri(s),
+                    _ => false,
+                },
+                _ => false,
+            },
+        },
+        .B64url => match mode {
+            .Json => match val {
+                .Text(s) => is_valid_b64url(s),
+                _ => false,
+            },
+            .Cbor => match val {
+                .Tag { tag, value } if tag == 33u64 => match value.view() {
+                    .Text(s) => is_valid_b64url(s),
+                    _ => false,
+                },
+                _ => false,
+            },
+        },
+        .B64legacy => match mode {
+            .Json => match val {
+                .Text(s) => is_valid_b64legacy(s),
+                _ => false,
+            },
+            .Cbor => match val {
+                .Tag { tag, value } if tag == 34u64 => match value.view() {
+                    .Text(s) => is_valid_b64legacy(s),
+                    _ => false,
+                },
+                _ => false,
+            },
+        },
+        .Regexp => match mode {
+            .Json => match val {
+                .Text(s) => is_valid_regex_pattern(s),
+                _ => false,
+            },
+            .Cbor => match val {
+                .Tag { tag, value } if tag == 35u64 => match value.view() {
+                    .Text(s) => is_valid_regex_pattern(s),
+                    _ => false,
+                },
+                _ => false,
+            },
+        },
+        .MimeMessage => match mode {
+            .Json => val is .Text(_),
+            .Cbor => match val {
+                .Tag { tag, value } if tag == 36u64 => value.view() is .Text(_),
+                _ => false,
+            },
+        },
+        .CborAny => match val {
+            .Tag { tag, value: _ } => tag == 55799u64,
+            _ => false,
+        },
+    }
+}
+
+priv fn is_exp_mantissa_pair(v: CborValue) -> bool {
+    let .Array(items) = v else { return false }
+    if items.len() != 2u64 {
+        return false
+    }
+    let e_ok: bool = items[0] is .Uint(_) | .Nint(_)
+    let m_ok: bool = match items[1] {
+        .Uint(_) | .Nint(_) => true,
+        .Tag { tag, value } if tag == 2u64 || tag == 3u64 => value.view() is .Bytes(_),
+        _ => false,
+    }
+    e_ok && m_ok
+}
+
+// =============================================================================
+// Format Validators: RFC 3339 tdate, RFC 3986 URI, Base64URL, Base64, Regex
+// =============================================================================
+
+/// Validate an RFC 3339 date-time string (`tdate`, `#6.0(tstr)`).
+/// Enforces Gregorian calendar leap years, valid time fields, and timezone (`Z`/`[+-]HH:MM`).
+pub fn is_valid_rfc3339_tdate(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len
+    if n < 20u64 {
+        return false
+    }
+    // YYYY-MM-DD(T|t)HH:MM:SS
+    let year: u64 = parse_fixed_digits(b, 0u64, 4u64) ?? return false
+    if b[4] != '-' { return false }
+    let month: u64 = parse_fixed_digits(b, 5u64, 2u64) ?? return false
+    if b[7] != '-' { return false }
+    let day: u64 = parse_fixed_digits(b, 8u64, 2u64) ?? return false
+    if b[10] != 'T' && b[10] != 't' { return false }
+    let hour: u64 = parse_fixed_digits(b, 11u64, 2u64) ?? return false
+    if b[13] != ':' { return false }
+    let minute: u64 = parse_fixed_digits(b, 14u64, 2u64) ?? return false
+    if b[16] != ':' { return false }
+    let second: u64 = parse_fixed_digits(b, 17u64, 2u64) ?? return false
+
+    if month < 1u64 || month > 12u64 { return false }
+    let max_day: u64 = days_in_month(year, month)
+    if day < 1u64 || day > max_day { return false }
+    if hour > 23u64 || minute > 59u64 || second > 60u64 { return false }
+
+    let pos: u64 = 19u64
+    // Optional fractional seconds `.1*DIGIT`
+    if pos < n && b[pos] == '.' {
+        pos += 1u64
+        let frac_start: u64 = pos
+        while pos < n && b[pos] >= '0' && b[pos] <= '9' {
+            pos += 1u64
+        }
+        if pos == frac_start {
+            return false
+        }
+    }
+    if pos >= n {
+        return false
+    }
+    // Timezone: 'Z' | 'z' | ('+' | '-') HH ':' MM
+    let tz: u8 = b[pos]
+    if tz == 'Z' || tz == 'z' {
+        return pos + 1u64 == n
+    }
+    if tz == '+' || tz == '-' {
+        if pos + 6u64 != n {
+            return false
+        }
+        let tzh: u64 = parse_fixed_digits(b, pos + 1u64, 2u64) ?? return false
+        if b[pos + 3u64] != ':' { return false }
+        let tzm: u64 = parse_fixed_digits(b, pos + 4u64, 2u64) ?? return false
+        return tzh <= 23u64 && tzm <= 59u64
+    }
+    false
+}
+
+priv fn parse_fixed_digits(b: [u8], start: u64, count: u64) -> Option<u64> {
+    if start + count > b.len {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let c: u8 = b[start + i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2u64 {
+        let leap: bool = (year % 4u64 == 0u64 && year % 100u64 != 0u64) || (year % 400u64 == 0u64)
+        if leap { 29u64 } else { 28u64 }
+    } else if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 {
+        30u64
+    } else {
+        31u64
+    }
+}
+
+/// Validate an RFC 3986 URI (`scheme ":" hier-part [ "?" query ] [ "#" fragment ]`).
+pub fn is_valid_uri(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len
+    if n < 2u64 {
+        return false
+    }
+    let c0: u8 = b[0]
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n && b[i] != ':' {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    if i >= n || b[i] != ':' {
+        return false
+    }
+    i += 1u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == '%' {
+            if i + 2u64 >= n || hex_val(b[i + 1u64]).is_none() || hex_val(b[i + 2u64]).is_none() {
+                return false
+            }
+            i += 3u64
+            continue
+        }
+        // RFC 3986 allowed ASCII URI characters (unreserved + gen-delims + sub-delims)
+        if c <= 0x20u8 || c >= 0x7fu8 || c == '<' || c == '>' || c == '"'
+            || c == '{' || c == '}' || c == '|' || c == '\\' || c == '^' || c == '`' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Strict unpadded base64url validation per RFC 8949 §3.4.5.2 (`b64url`, `#6.33(tstr)`).
+pub fn is_valid_b64url(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        if b[i] == '=' {
+            return false
+        }
+    }
+    decode_base64_strict(b, true, false, true).is_some()
+}
+
+/// Standard base64 validation (`b64legacy`, `#6.34(tstr)`).
+pub fn is_valid_b64legacy(s: str) -> bool {
+    decode_base64_strict(s, false, true, true).is_some()
+}
+
+/// True iff `pattern` compiles as a valid regular expression in `regex` (DFA/Pike or PCRE).
+pub fn is_valid_regex_pattern(pattern: str) -> bool {
+    let fast_ok: bool = try {
+        let _ = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?
+        true
+    } catch {
+        regex.Refused { .. } => false,
+    }
+    if fast_ok {
+        return true
+    }
+    try {
+        let _ = regex.compile_pcre(pattern)?
+        true
+    } catch {
+        regex.Refused { .. } => false,
+    }
+}
+
+/// Compile `pattern` (using Blood's `regex.Matcher`, falling back to `regex.compile_pcre` for
+/// backreferences/lookarounds) and test `text`.
+/// Returns `.None` if `pattern` fails to compile; `.Some(true)` on match; `.Some(false)` on non-match.
+pub fn eval_regex_match(pattern: str, text: str, full_match: bool) -> Option<bool> {
+    let fast: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+    if fast is .Some(m) {
+        if full_match {
+            return .Some(m.matches(text))
+        }
+        return .Some(m.is_match_bytes_at(text, 0u64))
+    }
+    let pcre_pat: str = if full_match { "\\A(?:${pattern})\\z" } else { pattern.clone() }
+    let pcre: Option<regex.PcreMatcher> = try {
+        .Some(regex.compile_pcre(pcre_pat)?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+    match pcre {
+        .Some(pm) => .Some(pm.is_match(text)),
+        .None => .None,
+    }
+}

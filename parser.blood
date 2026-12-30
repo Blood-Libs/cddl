@@ -1,0 +1,743 @@
+/// Recursive-descent RFC 8610 / RFC 9165 / RFC 9682 CDDL parser with `MAX_DEPTH = 128`
+/// guard, duplicate/conflicting rule enforcement, and transitive rule-kind classification.
+namespace cddl
+
+/// Deterministic SipHash-1-3 key for pure `caps: []` internal maps.
+@inline
+priv fn parser_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x43u8, 0x44u8, 0x44u8, 0x4cu8, 0x5fu8, 0x52u8, 0x46u8, 0x43u8,
+        0x38u8, 0x36u8, 0x31u8, 0x30u8, 0x5fu8, 0x4bu8, 0x45u8, 0x59u8,
+    ])
+}
+
+priv struct Parser {
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+}
+
+/// Parse a CDDL source string into a `Cddl` AST.
+pub fn parse(src: str) -> Cddl fails { CddlError } {
+    parse_bytes(src)?
+}
+
+/// Parse raw UTF-8 CDDL bytes into a `Cddl` AST.
+pub fn parse_bytes(bytes: [u8]) -> Cddl fails { CddlError } {
+    let tokens = tokenize_bytes(bytes)?
+    let p = Parser { tokens: move tokens, pos: 0u64 }
+    let rules: Vec<Rule> = Vec.new()
+    // Track declared rule kinds per name for duplicate/conflict detection:
+    // 1 = plain `=`, 2 = `/=`, 3 = `//=`
+    let seen: std.SecureMap<str, u8> = std.SecureMap.with_key(parser_sip_key())
+    while !at_eof(p) {
+        let rule = parse_rule(mut p, mut seen)?
+        rules.push(move rule)
+    }
+    resolve_group_alias_rules(mut rules)
+    Cddl { rules: move rules }
+}
+
+@inline
+priv fn cur_span(p: Parser) -> Span {
+    p.tokens[p.pos].span
+}
+
+@inline
+priv fn at_eof(p: Parser) -> bool {
+    p.tokens[p.pos].kind is .Eof
+}
+
+priv fn err_here(p: Parser, kind: CddlErrorKind, move msg: str) -> CddlError {
+    let sp = cur_span(p)
+    CddlError.new(sp.line, sp.col, sp.start, kind, move msg)
+}
+
+priv fn expect_depth(p: Parser, depth: u64) fails { CddlError } {
+    if depth >= MAX_DEPTH {
+        fail err_here(p, .MaxDepthExceeded, "CDDL nesting depth exceeded ${MAX_DEPTH}")
+    }
+}
+
+priv fn parse_rule(mut p: Parser, mut seen: std.SecureMap<str, u8>) -> Rule fails { CddlError } {
+    let start_sp = cur_span(p)
+    let (name, socket): (str, SocketPlug) = match p.tokens[p.pos].kind {
+        .Ident { name: n, socket: s } => {
+            p.pos += 1u64
+            (n.clone(), s)
+        },
+        .Eof => fail err_here(p, .UnexpectedEof, "expected rule name"),
+        _ => fail err_here(p, .UnexpectedToken, "expected rule identifier at start of rule"),
+    }
+
+    // Optional formal generic parameters `<T, U>`
+    let generic_params: Vec<str> = Vec.new()
+    if p.tokens[p.pos].kind is .LAngle {
+        p.pos += 1u64
+        while true {
+            match p.tokens[p.pos].kind {
+                .Ident { name: pname, socket: _ } => {
+                    generic_params.push(pname.clone())
+                    p.pos += 1u64
+                },
+                _ => fail err_here(p, .UnexpectedToken, "expected generic parameter identifier"),
+            }
+            if p.tokens[p.pos].kind is .Comma {
+                p.pos += 1u64
+                continue
+            }
+            break
+        }
+        if !(p.tokens[p.pos].kind is .RAngle) {
+            fail err_here(p, .UnexpectedToken, "expected '>' closing generic parameter list")
+        }
+        p.pos += 1u64
+    }
+
+    // Assignment operator `=`, `/=`, or `//=`
+    let assign: AssignOp = match p.tokens[p.pos].kind {
+        .Assign => {
+            p.pos += 1u64
+            .Assign
+        },
+        .TypeChoiceAlt => {
+            p.pos += 1u64
+            .TypeChoiceAlt
+        },
+        .GroupChoiceAlt => {
+            p.pos += 1u64
+            .GroupChoiceAlt
+        },
+        .Eof => fail err_here(p, .UnexpectedEof, "expected '=', '/=', or '//=' after rule '${name}'"),
+        _ => fail err_here(p, .UnexpectedToken, "expected '=', '/=', or '//=' after rule '${name}'"),
+    }
+
+    // Enforce RFC 8610 Appendix C / anweiss/cddl incremental & duplicate rule constraints
+    let prev_opt: Option<u8> = match seen.get_view_str(name) {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    match assign {
+        .Assign => {
+            if prev_opt.is_some() {
+                fail CddlError.new(
+                    start_sp.line,
+                    start_sp.col,
+                    start_sp.start,
+                    .DuplicateRule,
+                    "rule '${name}' is already defined",
+                )
+            }
+            seen.insert(name.clone(), 1u8)
+        },
+        .TypeChoiceAlt => {
+            if socket is .Group {
+                fail CddlError.new(
+                    start_sp.line,
+                    start_sp.col,
+                    start_sp.start,
+                    .UnexpectedToken,
+                    "group socket '${name}' cannot use type choice '/='",
+                )
+            }
+            if prev_opt is .Some(3u8) {
+                fail CddlError.new(
+                    start_sp.line,
+                    start_sp.col,
+                    start_sp.start,
+                    .DuplicateRule,
+                    "rule '${name}' is already defined as a group choice",
+                )
+            }
+            if prev_opt.is_none() {
+                seen.insert(name.clone(), 2u8)
+            }
+        },
+        .GroupChoiceAlt => {
+            if socket is .Type {
+                fail CddlError.new(
+                    start_sp.line,
+                    start_sp.col,
+                    start_sp.start,
+                    .UnexpectedToken,
+                    "type socket '${name}' cannot use group choice '//='",
+                )
+            }
+            if prev_opt is .Some(2u8) {
+                fail CddlError.new(
+                    start_sp.line,
+                    start_sp.col,
+                    start_sp.start,
+                    .DuplicateRule,
+                    "rule '${name}' is already defined as a type choice",
+                )
+            }
+            if prev_opt.is_none() {
+                seen.insert(name.clone(), 3u8)
+            }
+        },
+    }
+
+    let kind: RuleKind = match assign {
+        .TypeChoiceAlt => {
+            let te = parse_type_expr(mut p, 0u64)?
+            .Type(move te)
+        },
+        .GroupChoiceAlt => {
+            let ge = parse_group_entry(mut p, 0u64)?
+            .Group(move ge)
+        },
+        .Assign => parse_assign_rhs(mut p, 0u64)?,
+    }
+
+    let end_offset: u64 = if p.pos > 0u64 { p.tokens[p.pos - 1u64].span.end } else { start_sp.end }
+    let rule_span = Span { start: start_sp.start, end: end_offset, line: start_sp.line, col: start_sp.col }
+    Rule {
+        name: move name,
+        socket,
+        generic_params: move generic_params,
+        assign,
+        kind: move kind,
+        span: rule_span,
+    }
+}
+
+/// Parse the RHS of `name = RHS`, disambiguating type rules from group rules cleanly.
+priv fn parse_assign_rhs(mut p: Parser, depth: u64) -> RuleKind fails { CddlError } {
+    expect_depth(p, depth)?
+    let rhs_sp = cur_span(p)
+
+    // Case 1: Starts with an occurrence indicator -> definitely a group rule!
+    if starts_with_occur(p) {
+        let ge = parse_group_entry(mut p, depth)?
+        return .Group(move ge)
+    }
+
+    // Case 2: Starts with `(` -> could be `()`, `(a: int, b: tstr)`, `(a // b)`, OR `(t1 / t2)`
+    if p.tokens[p.pos].kind is .LParen {
+        let saved: u64 = p.pos
+        p.pos += 1u64
+        let g = parse_group(mut p, depth + 1u64)?
+        if !(p.tokens[p.pos].kind is .RParen) {
+            fail err_here(p, .UnexpectedToken, "expected ')' closing parenthesized expression")
+        }
+        p.pos += 1u64
+        // If followed by a type/member operator (`/` / `..` / `...` / `.ctrl` / `^` / `=>` / `:`),
+        // re-parse from `saved` so `(t1) / t2` or `(a / b) => c` parses cleanly.
+        if is_post_type2_or_key_delim(p.tokens[p.pos].kind) {
+            p.pos = saved
+            return parse_non_paren_rhs(mut p, depth, rhs_sp)?
+        }
+        // Check if `g` is purely a single parenthesized type `( te )` (no `,`, no `//`, no occur, no key, non-empty)
+        if g.choices.len() == 1u64 && g.choices[0].entries.len() == 1u64 {
+            let only_occ = g.choices[0].entries[0].occur
+            if only_occ.is_none() {
+                if g.choices[0].entries[0].kind is .ValueType(_) {
+                    let inner_te: TypeExpr = match g.choices[0].entries[0].kind {
+                        .ValueType(te) => te.clone(),
+                        _ => fail err_here(p, .InvalidGroupEntry, "internal parser invariant"),
+                    }
+                    let end_off: u64 = p.tokens[p.pos - 1u64].span.end
+                    let sp = Span { start: rhs_sp.start, end: end_off, line: rhs_sp.line, col: rhs_sp.col }
+                    let t1 = Type1 { target: .Parenthesized(Box.new(move inner_te)), op: .None, span: sp }
+                    let choices: Vec<Type1> = Vec.new()
+                    choices.push(move t1)
+                    return .Type(TypeExpr { choices: move choices, span: sp })
+                }
+            }
+        }
+        let end_off: u64 = p.tokens[p.pos - 1u64].span.end
+        let sp = Span { start: rhs_sp.start, end: end_off, line: rhs_sp.line, col: rhs_sp.col }
+        return .Group(GroupEntry { occur: .None, kind: .InlineGroup(move g), span: sp })
+    }
+
+    parse_non_paren_rhs(mut p, depth, rhs_sp)?
+}
+
+priv fn parse_non_paren_rhs(mut p: Parser, depth: u64, rhs_sp: Span) -> RuleKind fails { CddlError } {
+    let first = parse_type1(mut p, depth)?
+    if p.tokens[p.pos].kind is .Colon {
+        let mk = type1_to_colon_member_key(move first, p)?
+        p.pos += 1u64
+        let val = parse_type_expr(mut p, depth)?
+        let end_off: u64 = p.tokens[p.pos - 1u64].span.end
+        let sp = Span { start: rhs_sp.start, end: end_off, line: rhs_sp.line, col: rhs_sp.col }
+        return .Group(GroupEntry { occur: .None, kind: .Member { key: move mk, value: move val }, span: sp })
+    }
+    if p.tokens[p.pos].kind is .Caret | .Arrow {
+        let is_cut: bool = false
+        if p.tokens[p.pos].kind is .Caret {
+            is_cut = true
+            p.pos += 1u64
+            if !(p.tokens[p.pos].kind is .Arrow) {
+                fail err_here(p, .UnexpectedToken, "expected '=>' after cut '^'")
+            }
+        }
+        p.pos += 1u64
+        let val = parse_type_expr(mut p, depth)?
+        let end_off: u64 = p.tokens[p.pos - 1u64].span.end
+        let sp = Span { start: rhs_sp.start, end: end_off, line: rhs_sp.line, col: rhs_sp.col }
+        let mk = MemberKey.Type1 { key_type: Box.new(move first), is_cut }
+        return .Group(GroupEntry { occur: .None, kind: .Member { key: move mk, value: move val }, span: sp })
+    }
+    let choices: Vec<Type1> = Vec.new()
+    choices.push(move first)
+    while p.tokens[p.pos].kind is .Slash {
+        p.pos += 1u64
+        let next_t1 = parse_type1(mut p, depth)?
+        choices.push(move next_t1)
+    }
+    let end_off: u64 = p.tokens[p.pos - 1u64].span.end
+    let sp = Span { start: rhs_sp.start, end: end_off, line: rhs_sp.line, col: rhs_sp.col }
+    .Type(TypeExpr { choices: move choices, span: sp })
+}
+
+@inline
+priv fn is_post_type2_or_key_delim(k: TokenKind) -> bool {
+    k is .Slash | .RangeInclusive | .RangeExclusive | .Control(_) | .Caret | .Arrow | .Colon
+}
+
+/// True iff the parser is positioned at an occurrence indicator (`?`, `+`, `*`, or adjacent `n*`).
+priv fn starts_with_occur(p: Parser) -> bool {
+    match p.tokens[p.pos].kind {
+        .Question | .Plus | .Star => true,
+        .Uint(_) => {
+            if p.pos + 1u64 < p.tokens.len() {
+                if p.tokens[p.pos + 1u64].kind is .Star {
+                    return p.tokens[p.pos].span.end == p.tokens[p.pos + 1u64].span.start
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn parse_optional_occur(mut p: Parser) -> Option<Occur> {
+    match p.tokens[p.pos].kind {
+        .Question => {
+            p.pos += 1u64
+            .Some(.Optional)
+        },
+        .Plus => {
+            p.pos += 1u64
+            .Some(.OneOrMore)
+        },
+        .Star => {
+            let star_end: u64 = p.tokens[p.pos].span.end
+            p.pos += 1u64
+            match p.tokens[p.pos].kind {
+                .Uint(hi) if p.tokens[p.pos].span.start == star_end => {
+                    p.pos += 1u64
+                    .Some(.Bounds { lower: .None, upper: .Some(hi) })
+                },
+                _ => .Some(.ZeroOrMore),
+            }
+        },
+        .Uint(lo) => {
+            let lo_end: u64 = p.tokens[p.pos].span.end
+            if p.pos + 1u64 < p.tokens.len()
+                && (p.tokens[p.pos + 1u64].kind is .Star)
+                && p.tokens[p.pos + 1u64].span.start == lo_end {
+                let star_end: u64 = p.tokens[p.pos + 1u64].span.end
+                p.pos += 2u64
+                match p.tokens[p.pos].kind {
+                    .Uint(hi) if p.tokens[p.pos].span.start == star_end => {
+                        p.pos += 1u64
+                        .Some(.Bounds { lower: .Some(lo), upper: .Some(hi) })
+                    },
+                    _ => .Some(.Bounds { lower: .Some(lo), upper: .None }),
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_type_expr(mut p: Parser, depth: u64) -> TypeExpr fails { CddlError } {
+    expect_depth(p, depth)?
+    let start_sp = cur_span(p)
+    let choices: Vec<Type1> = Vec.new()
+    let first = parse_type1(mut p, depth)?
+    choices.push(move first)
+    while p.tokens[p.pos].kind is .Slash {
+        p.pos += 1u64
+        let next_t1 = parse_type1(mut p, depth)?
+        choices.push(move next_t1)
+    }
+    let end_off: u64 = p.tokens[p.pos - 1u64].span.end
+    TypeExpr {
+        choices: move choices,
+        span: Span { start: start_sp.start, end: end_off, line: start_sp.line, col: start_sp.col },
+    }
+}
+
+priv fn parse_type1(mut p: Parser, depth: u64) -> Type1 fails { CddlError } {
+    expect_depth(p, depth)?
+    let start_sp = cur_span(p)
+    let target = parse_type2(mut p, depth)?
+    let op: Option<TypeOp> = match p.tokens[p.pos].kind {
+        .RangeInclusive => {
+            p.pos += 1u64
+            let upper = parse_type2(mut p, depth)?
+            .Some(.Range { op: .Inclusive, upper: Box.new(move upper) })
+        },
+        .RangeExclusive => {
+            p.pos += 1u64
+            let upper = parse_type2(mut p, depth)?
+            .Some(.Range { op: .Exclusive, upper: Box.new(move upper) })
+        },
+        .Control(ctrl) => {
+            p.pos += 1u64
+            let controller = parse_type2(mut p, depth)?
+            .Some(.Control { op: ctrl, controller: Box.new(move controller) })
+        },
+        _ => .None,
+    }
+    let end_off: u64 = p.tokens[p.pos - 1u64].span.end
+    Type1 {
+        target: move target,
+        op: move op,
+        span: Span { start: start_sp.start, end: end_off, line: start_sp.line, col: start_sp.col },
+    }
+}
+
+priv fn parse_optional_generic_args(mut p: Parser, depth: u64) -> Vec<Type1> fails { CddlError } {
+    let args: Vec<Type1> = Vec.new()
+    if !(p.tokens[p.pos].kind is .LAngle) {
+        return args
+    }
+    p.pos += 1u64
+    while true {
+        let arg = parse_type1(mut p, depth + 1u64)?
+        args.push(move arg)
+        if p.tokens[p.pos].kind is .Comma {
+            p.pos += 1u64
+            continue
+        }
+        break
+    }
+    if !(p.tokens[p.pos].kind is .RAngle) {
+        fail err_here(p, .UnexpectedToken, "expected '>' closing generic arguments")
+    }
+    p.pos += 1u64
+    args
+}
+
+priv fn parse_type2(mut p: Parser, depth: u64) -> Type2 fails { CddlError } {
+    expect_depth(p, depth)?
+    match p.tokens[p.pos].kind {
+        .Uint(u) => {
+            p.pos += 1u64
+            .Literal(.Uint(u))
+        },
+        .Nint(arg) => {
+            p.pos += 1u64
+            .Literal(.Nint(arg))
+        },
+        .Float(f) => {
+            p.pos += 1u64
+            .Literal(.Float(f))
+        },
+        .Text(s) => {
+            let owned: str = s.clone()
+            p.pos += 1u64
+            .Literal(.Text(move owned))
+        },
+        .Bytes { kind, data } => {
+            let owned: Vec<u8> = data.clone()
+            p.pos += 1u64
+            .Literal(.Bytes { kind, data: move owned })
+        },
+        .Ident { name, socket } => {
+            let owned: str = name.clone()
+            p.pos += 1u64
+            let args = parse_optional_generic_args(mut p, depth)?
+            .Typename { name: move owned, socket, generic_args: move args }
+        },
+        .LParen => {
+            p.pos += 1u64
+            let inner = parse_type_expr(mut p, depth + 1u64)?
+            if !(p.tokens[p.pos].kind is .RParen) {
+                fail err_here(p, .UnexpectedToken, "expected ')' closing parenthesized type")
+            }
+            p.pos += 1u64
+            .Parenthesized(Box.new(move inner))
+        },
+        .LBrace => {
+            p.pos += 1u64
+            let g = parse_group(mut p, depth + 1u64)?
+            if !(p.tokens[p.pos].kind is .RBrace) {
+                fail err_here(p, .UnexpectedToken, "expected '}' closing map")
+            }
+            p.pos += 1u64
+            .Map(move g)
+        },
+        .LBracket => {
+            p.pos += 1u64
+            let g = parse_group(mut p, depth + 1u64)?
+            if !(p.tokens[p.pos].kind is .RBracket) {
+                fail err_here(p, .UnexpectedToken, "expected ']' closing array")
+            }
+            p.pos += 1u64
+            .Array(move g)
+        },
+        .Tilde => {
+            p.pos += 1u64
+            let (name, socket): (str, SocketPlug) = match p.tokens[p.pos].kind {
+                .Ident { name: n, socket: s } => {
+                    p.pos += 1u64
+                    (n.clone(), s)
+                },
+                _ => fail err_here(p, .UnexpectedToken, "expected type name after unwrap '~'"),
+            }
+            let args = parse_optional_generic_args(mut p, depth)?
+            .Unwrap { name: move name, socket, generic_args: move args }
+        },
+        .Ampersand => {
+            p.pos += 1u64
+            if p.tokens[p.pos].kind is .LParen {
+                p.pos += 1u64
+                let g = parse_group(mut p, depth + 1u64)?
+                if !(p.tokens[p.pos].kind is .RParen) {
+                    fail err_here(p, .UnexpectedToken, "expected ')' closing group enumeration '&(...)'")
+                }
+                p.pos += 1u64
+                .EnumGroup(move g)
+            } else {
+                let (name, socket): (str, SocketPlug) = match p.tokens[p.pos].kind {
+                    .Ident { name: n, socket: s } => {
+                        p.pos += 1u64
+                        (n.clone(), s)
+                    },
+                    _ => fail err_here(p, .UnexpectedToken, "expected group name or '(' after '&'"),
+                }
+                let args = parse_optional_generic_args(mut p, depth)?
+                .EnumRef { name: move name, socket, generic_args: move args }
+            }
+        },
+        .HashAny => {
+            p.pos += 1u64
+            let inner = parse_optional_tag_inner(mut p, depth)?
+            .Tagged { major: .None, constraint: .None, inner: move inner }
+        },
+        .HashMajor(m) => {
+            p.pos += 1u64
+            let inner = parse_optional_tag_inner(mut p, depth)?
+            .Tagged { major: .Some(m), constraint: .None, inner: move inner }
+        },
+        .HashMajorVal { major, value } => {
+            p.pos += 1u64
+            let inner = parse_optional_tag_inner(mut p, depth)?
+            .Tagged { major: .Some(major), constraint: .Literal(value), inner: move inner }
+        },
+        .HashMajorType(major) => {
+            p.pos += 1u64
+            let constraint_te = parse_type_expr(mut p, depth + 1u64)?
+            if !(p.tokens[p.pos].kind is .RAngle) {
+                fail err_here(p, .InvalidTag, "expected '>' closing tag type constraint '#${major}.<...>'")
+            }
+            p.pos += 1u64
+            let inner = parse_optional_tag_inner(mut p, depth)?
+            .Tagged { major: .Some(major), constraint: .Type(Box.new(move constraint_te)), inner: move inner }
+        },
+        .Eof => fail err_here(p, .UnexpectedEof, "unexpected end of input while expecting a type"),
+        _ => fail err_here(p, .UnexpectedToken, "unexpected token while expecting a type"),
+    }
+}
+
+priv fn parse_optional_tag_inner(mut p: Parser, depth: u64) -> Option<Box<TypeExpr>> fails { CddlError } {
+    if p.tokens[p.pos].kind is .LParen {
+        p.pos += 1u64
+        let inner = parse_type_expr(mut p, depth + 1u64)?
+        if !(p.tokens[p.pos].kind is .RParen) {
+            fail err_here(p, .InvalidTag, "expected ')' closing tagged type expression")
+        }
+        p.pos += 1u64
+        .Some(Box.new(move inner))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_group(mut p: Parser, depth: u64) -> Group fails { CddlError } {
+    expect_depth(p, depth)?
+    let start_sp = cur_span(p)
+    let choices: Vec<GroupChoice> = Vec.new()
+    let first = parse_group_choice(mut p, depth)?
+    choices.push(move first)
+    while p.tokens[p.pos].kind is .DoubleSlash {
+        p.pos += 1u64
+        let next_gc = parse_group_choice(mut p, depth)?
+        choices.push(move next_gc)
+    }
+    let end_off: u64 = if p.pos > 0u64 { p.tokens[p.pos - 1u64].span.end } else { start_sp.end }
+    Group {
+        choices: move choices,
+        span: Span { start: start_sp.start, end: end_off, line: start_sp.line, col: start_sp.col },
+    }
+}
+
+priv fn at_group_choice_end(p: Parser) -> bool {
+    p.tokens[p.pos].kind is .RParen | .RBrace | .RBracket | .DoubleSlash | .Eof
+}
+
+priv fn parse_group_choice(mut p: Parser, depth: u64) -> GroupChoice fails { CddlError } {
+    let start_sp = cur_span(p)
+    let entries: Vec<GroupEntry> = Vec.new()
+    while !at_group_choice_end(p) {
+        let entry = parse_group_entry(mut p, depth)?
+        entries.push(move entry)
+        if p.tokens[p.pos].kind is .Comma {
+            p.pos += 1u64
+        }
+    }
+    let end_off: u64 = if p.pos > 0u64 { p.tokens[p.pos - 1u64].span.end } else { start_sp.end }
+    GroupChoice {
+        entries: move entries,
+        span: Span { start: start_sp.start, end: end_off, line: start_sp.line, col: start_sp.col },
+    }
+}
+
+priv fn parse_group_entry(mut p: Parser, depth: u64) -> GroupEntry fails { CddlError } {
+    expect_depth(p, depth)?
+    let start_sp = cur_span(p)
+    let occur = parse_optional_occur(mut p)
+
+    // Parenthesized inline group `( group )` — unless immediately followed by a type/key delimiter.
+    if p.tokens[p.pos].kind is .LParen {
+        let saved: u64 = p.pos
+        p.pos += 1u64
+        let g = parse_group(mut p, depth + 1u64)?
+        if !(p.tokens[p.pos].kind is .RParen) {
+            fail err_here(p, .UnexpectedToken, "expected ')' closing inline group")
+        }
+        p.pos += 1u64
+        if !is_post_type2_or_key_delim(p.tokens[p.pos].kind) {
+            let end_off: u64 = p.tokens[p.pos - 1u64].span.end
+            let sp = Span { start: start_sp.start, end: end_off, line: start_sp.line, col: start_sp.col }
+            return GroupEntry { occur, kind: .InlineGroup(move g), span: sp }
+        }
+        // Followed by `=>`, `:`, `/`, `..`, `...`, or `.ctrl`: re-parse as Type1 / MemberKey.
+        p.pos = saved
+    }
+
+    let first = parse_type1(mut p, depth)?
+
+    // Member key with colon (`bareword: type` or `value: type`)
+    if p.tokens[p.pos].kind is .Colon {
+        let mk = type1_to_colon_member_key(move first, p)?
+        p.pos += 1u64
+        let val = parse_type_expr(mut p, depth)?
+        let end_off: u64 = p.tokens[p.pos - 1u64].span.end
+        let sp = Span { start: start_sp.start, end: end_off, line: start_sp.line, col: start_sp.col }
+        return GroupEntry { occur, kind: .Member { key: move mk, value: move val }, span: sp }
+    }
+
+    // Member key with arrow (`type1 [^] => type`)
+    if p.tokens[p.pos].kind is .Caret | .Arrow {
+        let is_cut: bool = false
+        if p.tokens[p.pos].kind is .Caret {
+            is_cut = true
+            p.pos += 1u64
+            if !(p.tokens[p.pos].kind is .Arrow) {
+                fail err_here(p, .UnexpectedToken, "expected '=>' after cut '^'")
+            }
+        }
+        p.pos += 1u64
+        let val = parse_type_expr(mut p, depth)?
+        let end_off: u64 = p.tokens[p.pos - 1u64].span.end
+        let sp = Span { start: start_sp.start, end: end_off, line: start_sp.line, col: start_sp.col }
+        let mk = MemberKey.Type1 { key_type: Box.new(move first), is_cut }
+        return GroupEntry { occur, kind: .Member { key: move mk, value: move val }, span: sp }
+    }
+
+    // Otherwise bare value type or named group reference (supporting type choices `t1 / t2`)
+    let choices: Vec<Type1> = Vec.new()
+    choices.push(move first)
+    while p.tokens[p.pos].kind is .Slash {
+        p.pos += 1u64
+        let next_t1 = parse_type1(mut p, depth)?
+        choices.push(move next_t1)
+    }
+    let end_off: u64 = p.tokens[p.pos - 1u64].span.end
+    let sp = Span { start: start_sp.start, end: end_off, line: start_sp.line, col: start_sp.col }
+    GroupEntry {
+        occur,
+        kind: .ValueType(TypeExpr { choices: move choices, span: sp }),
+        span: sp,
+    }
+}
+
+priv fn type1_to_colon_member_key(move t1: Type1, p: Parser) -> MemberKey fails { CddlError } {
+    if t1.op.is_some() {
+        fail err_here(p, .InvalidGroupEntry, "colon member key must be a bareword or literal value (use '=>' for type expressions)")
+    }
+    match move t1.target {
+        .Literal(lit) => .Value(move lit),
+        .Typename { name, socket: _, generic_args } => {
+            if !generic_args.is_empty() {
+                fail err_here(p, .InvalidGroupEntry, "colon member key cannot carry generic arguments (use '=>')")
+            }
+            .Bareword(move name)
+        },
+        _ => fail err_here(p, .InvalidGroupEntry, "colon member key must be a bareword or literal value (use '=>')"),
+    }
+}
+
+/// Transitively classify rules of the form `e = ( f )` / `g = h` as `RuleKind.Group`
+/// when their target is a `RuleKind.Group` rule (RFC 8610 §3.2 & `tricky.cddl`).
+priv fn resolve_group_alias_rules(mut rules: Vec<Rule>) {
+    let group_names: std.SecureMap<str, bool> = std.SecureMap.with_key(parser_sip_key())
+    for i in 0u64..rules.len() {
+        if rules[i].kind is .Group(_) {
+            group_names.insert(rules[i].name.clone(), true)
+        }
+    }
+    let changed: bool = true
+    while changed {
+        changed = false
+        for i in 0u64..rules.len() {
+            if rules[i].kind is .Group(_) {
+                continue
+            }
+            let target_name_opt: Option<str> = extract_plain_ref_name(rules[i].kind)
+            if target_name_opt is .Some(tname) {
+                if group_names.get_view_str(tname).is_some() {
+                    let te_clone: Option<TypeExpr> = match rules[i].kind {
+                        .Type(te) => .Some(te.clone()),
+                        .Group(_) => .None,
+                    }
+                    if te_clone is .Some(te) {
+                        let sp = te.span
+                        let new_ge = GroupEntry { occur: .None, kind: .ValueType(move te), span: sp }
+                        rules[i].kind = .Group(move new_ge)
+                        group_names.insert(rules[i].name.clone(), true)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn extract_plain_ref_name(rk: RuleKind) -> Option<str> {
+    let .Type(te) = rk else { return .None }
+    unwrap_single_typename(te, 0u64)
+}
+
+priv fn unwrap_single_typename(te: TypeExpr, depth: u64) -> Option<str> {
+    if depth >= MAX_DEPTH || te.choices.len() != 1u64 {
+        return .None
+    }
+    let t1 = te.choices[0]
+    if t1.op.is_some() {
+        return .None
+    }
+    match t1.target {
+        .Typename { name, socket: _, generic_args: _ } => .Some(name.clone()),
+        .Parenthesized(inner) => unwrap_single_typename(inner.view(), depth + 1u64),
+        _ => .None,
+    }
+}

@@ -1,0 +1,2549 @@
+/// Compiled RFC 8610 / RFC 9165 CDDL schema (`CompiledCddl`) and unified JSON/CBOR
+/// validator with full generics, sockets, cuts, bounded array backtracking, control
+/// operators, and structured `$.items[2].id` error path diagnostics.
+namespace cddl
+
+/// Hard backtracking budget for sequential array/group matching (ReDoS protection).
+pub const MAX_BACKTRACK_STEPS: u64 = 100_000
+
+@inline
+priv fn validator_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x56u8, 0x41u8, 0x4cu8, 0x49u8, 0x44u8, 0x5fu8, 0x43u8, 0x44u8,
+        0x44u8, 0x4cu8, 0x5fu8, 0x38u8, 0x36u8, 0x31u8, 0x30u8, 0x21u8,
+    ])
+}
+
+/// Merged representation of a compiled CDDL rule (including `/=` and `//=` extensions).
+priv enum CompiledRule {
+    Type {
+        priv params: Vec<str>,
+        priv choices: Vec<Type1>,
+    },
+    Group {
+        priv params: Vec<str>,
+        priv choices: Vec<GroupChoice>,
+    },
+}
+
+/// Pre-compiled, HashDoS-resistant CDDL schema ready for repeated JSON and CBOR validations.
+pub struct CompiledCddl {
+    priv rules: std.SecureMap<str, CompiledRule>,
+    priv entry_rule: str,
+}
+
+/// Compile a CDDL source string into a `CompiledCddl`.
+pub fn compile(src: str) -> CompiledCddl fails { CddlError } {
+    CompiledCddl.compile(src)?
+}
+
+/// Compile a CDDL source string into a `CompiledCddl`.
+pub fn CompiledCddl.compile(src: str) -> CompiledCddl fails { CddlError } {
+    let ast = parse(src)?
+    CompiledCddl.from_ast(ast)?
+}
+
+/// Compile an already-parsed `Cddl` AST into a `CompiledCddl`, merging `/=` and `//=` choices
+/// in source order.
+pub fn CompiledCddl.from_ast(doc: Cddl) -> CompiledCddl fails { CddlError } {
+    let rules_map: std.SecureMap<str, CompiledRule> = std.SecureMap.with_key(validator_sip_key())
+    let entry: str = ""
+
+    for i in 0u64..doc.rules.len() {
+        let r = doc.rules[i]
+        if entry.is_empty() {
+            entry = r.name.clone()
+        }
+        match r.kind {
+            .Type(te) => {
+                let existing: Option<CompiledRule> = rules_map.remove(r.name)
+                match existing {
+                    .None => {
+                        rules_map.insert(
+                            r.name.clone(),
+                            CompiledRule.Type {
+                                params: r.generic_params.clone(),
+                                choices: te.choices.clone(),
+                            },
+                        )
+                    },
+                    .Some(.Type { params, choices }) => {
+                        if r.assign is .Assign {
+                            fail CddlError.new(
+                                r.span.line,
+                                r.span.col,
+                                r.span.start,
+                                .DuplicateRule,
+                                "rule '${r.name}' is already defined",
+                            )
+                        }
+                        let merged = choices
+                        for j in 0u64..te.choices.len() {
+                            merged.push(te.choices[j].clone())
+                        }
+                        let out_params = if params.is_empty() { r.generic_params.clone() } else { params }
+                        rules_map.insert(
+                            r.name.clone(),
+                            CompiledRule.Type { params: move out_params, choices: move merged },
+                        )
+                    },
+                    .Some(.Group { .. }) => {
+                        fail CddlError.new(
+                            r.span.line,
+                            r.span.col,
+                            r.span.start,
+                            .DuplicateRule,
+                            "rule '${r.name}' cannot mix type and group definitions",
+                        )
+                    },
+                }
+            },
+            .Group(ge) => {
+                let new_choices: Vec<GroupChoice> = group_entry_to_choices(ge)
+                let existing: Option<CompiledRule> = rules_map.remove(r.name)
+                match existing {
+                    .None => {
+                        rules_map.insert(
+                            r.name.clone(),
+                            CompiledRule.Group {
+                                params: r.generic_params.clone(),
+                                choices: move new_choices,
+                            },
+                        )
+                    },
+                    .Some(.Group { params, choices }) => {
+                        if r.assign is .Assign {
+                            fail CddlError.new(
+                                r.span.line,
+                                r.span.col,
+                                r.span.start,
+                                .DuplicateRule,
+                                "rule '${r.name}' is already defined",
+                            )
+                        }
+                        let merged = choices
+                        for j in 0u64..new_choices.len() {
+                            merged.push(new_choices[j].clone())
+                        }
+                        let out_params = if params.is_empty() { r.generic_params.clone() } else { params }
+                        rules_map.insert(
+                            r.name.clone(),
+                            CompiledRule.Group { params: move out_params, choices: move merged },
+                        )
+                    },
+                    .Some(.Type { .. }) => {
+                        fail CddlError.new(
+                            r.span.line,
+                            r.span.col,
+                            r.span.start,
+                            .DuplicateRule,
+                            "rule '${r.name}' cannot mix group and type definitions",
+                        )
+                    },
+                }
+            },
+        }
+    }
+
+    CompiledCddl { rules: move rules_map, entry_rule: move entry }
+}
+
+priv fn group_entry_to_choices(ge: GroupEntry) -> Vec<GroupChoice> {
+    if ge.occur.is_none() {
+        if ge.kind is .InlineGroup(g) {
+            return g.choices.clone()
+        }
+    }
+    let entries: Vec<GroupEntry> = Vec.new()
+    entries.push(ge.clone())
+    let out: Vec<GroupChoice> = Vec.new()
+    out.push(GroupChoice { entries: move entries, span: ge.span })
+    out
+}
+
+/// Name of the default entry rule (first rule in the CDDL document per RFC 8610 §2.1).
+@inline
+pub fn CompiledCddl.entry_rule(c: CompiledCddl) -> view str {
+    c.entry_rule
+}
+
+/// Number of distinct compiled rules in `c`.
+@inline
+pub fn CompiledCddl.rule_count(c: CompiledCddl) -> u64 {
+    c.rules.len()
+}
+
+/// True iff a compiled rule named `name` exists in `c`.
+@inline
+pub fn CompiledCddl.has_rule(c: CompiledCddl, name: str) -> bool {
+    c.rules.get_view_str(name).is_some()
+}
+
+// =============================================================================
+// Public Validation Entry Points
+// =============================================================================
+
+/// Parse `cddl_src`, parse `json_src` (RFC 8259), and validate against the first CDDL rule.
+pub fn validate_json_from_str(cddl_src: str, json_src: str) fails { ValidationError } {
+    let compiled = try { CompiledCddl.compile(cddl_src)? } catch {
+        CddlError { message, .. } => fail ValidationError.new("$", "", .SchemaParseError, message),
+    }
+    compiled.validate_json_str(json_src)?
+}
+
+/// Parse `cddl_src`, decode `cbor_bytes` (RFC 8949), and validate against the first CDDL rule.
+pub fn validate_cbor_from_slice(cddl_src: str, cbor_bytes: [u8]) fails { ValidationError } {
+    let compiled = try { CompiledCddl.compile(cddl_src)? } catch {
+        CddlError { message, .. } => fail ValidationError.new("$", "", .SchemaParseError, message),
+    }
+    compiled.validate_cbor(cbor_bytes)?
+}
+
+/// Parse `json_src` and validate it against the entry rule of `c`.
+pub fn CompiledCddl.validate_json_str(c: CompiledCddl, json_src: str) fails { ValidationError } {
+    let jv = try { std.json.Value.parse(json_src)? } catch {
+        std.json.Bad { at, expected, .. } => fail ValidationError.new(
+            "$",
+            c.entry_rule.clone(),
+            .JsonParseError,
+            "invalid JSON at byte ${at}: expected ${expected}",
+        ),
+    }
+    c.validate_json(jv)?
+}
+
+/// Validate a parsed `std.json.Value` against the entry rule of `c`.
+pub fn CompiledCddl.validate_json(c: CompiledCddl, val: std.json.Value) fails { ValidationError } {
+    c.validate_json_rule(c.entry_rule, val)?
+}
+
+/// Validate a parsed `std.json.Value` against a specific named rule in `c`.
+pub fn CompiledCddl.validate_json_rule(c: CompiledCddl, rule_name: str, val: std.json.Value) fails { ValidationError } {
+    let cv = CborValue.from_json(val)?
+    c.validate_value_rule(rule_name, cv, .Json)?
+}
+
+/// Decode `cbor_bytes` (RFC 8949) and validate against the entry rule of `c`.
+pub fn CompiledCddl.validate_cbor(c: CompiledCddl, cbor_bytes: [u8]) fails { ValidationError } {
+    c.validate_cbor_rule(c.entry_rule, cbor_bytes)?
+}
+
+/// Decode `cbor_bytes` (RFC 8949) and validate against a specific named rule in `c`.
+pub fn CompiledCddl.validate_cbor_rule(c: CompiledCddl, rule_name: str, cbor_bytes: [u8]) fails { ValidationError } {
+    let cv = try { decode_cbor(cbor_bytes)? } catch {
+        CborDecodeError { byte_offset, message, .. } => fail ValidationError.new(
+            "$",
+            rule_name.clone(),
+            .CborDecodeError,
+            "CBOR decode failed at byte ${byte_offset}: ${message}",
+        ),
+    }
+    c.validate_value_rule(rule_name, cv, .Cbor)?
+}
+
+/// Validate an already-decoded `CborValue` against the entry rule of `c`.
+pub fn CompiledCddl.validate_cbor_value(c: CompiledCddl, val: CborValue) fails { ValidationError } {
+    c.validate_value_rule(c.entry_rule, val, .Cbor)?
+}
+
+/// Validate an already-decoded `CborValue` against a specific named rule in `c`.
+pub fn CompiledCddl.validate_cbor_value_rule(c: CompiledCddl, rule_name: str, val: CborValue) fails { ValidationError } {
+    c.validate_value_rule(rule_name, val, .Cbor)?
+}
+
+priv fn CompiledCddl.validate_value_rule(
+    c: CompiledCddl,
+    rule_name: str,
+    val: CborValue,
+    mode: ValidationMode,
+) fails { ValidationError } {
+    if rule_name.is_empty() {
+        fail ValidationError.new("$", "", .UndefinedRule, "CDDL schema contains no rules")
+    }
+    let ctx = ValCtx {
+        mode,
+        steps_left: MAX_BACKTRACK_STEPS,
+        path_segs: Vec.new(),
+        rule_stack: Vec.new(),
+        env: Vec.new(),
+        active_same_val: Vec.new(),
+    }
+    let empty_args: Vec<Type1> = Vec.new()
+    validate_named_type(c, rule_name, .None, empty_args.view_of(), val, mut ctx, 0u64)?
+}
+
+// =============================================================================
+// Validation Context & Path Helpers
+// =============================================================================
+
+priv struct GenericBinding {
+    priv name: str,
+    priv arg: Type1,
+}
+
+priv struct ValCtx {
+    priv mode: ValidationMode,
+    priv steps_left: u64,
+    priv path_segs: Vec<str>,
+    priv rule_stack: Vec<str>,
+    priv env: Vec<GenericBinding>,
+    priv active_same_val: Vec<str>,
+}
+
+priv fn ctx_path(ctx: ValCtx) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('$')
+    for i in 0u64..ctx.path_segs.len() {
+        out.push_str(ctx.path_segs[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ctx_rule(ctx: ValCtx) -> str {
+    if ctx.rule_stack.is_empty() {
+        ""
+    } else {
+        ctx.rule_stack[ctx.rule_stack.len() - 1u64].clone()
+    }
+}
+
+priv fn ctx_err(ctx: ValCtx, kind: ValidationErrorKind, move msg: str) -> ValidationError {
+    ValidationError.new(ctx_path(ctx), ctx_rule(ctx), kind, move msg)
+}
+
+priv fn ctx_push_key_seg(mut ctx: ValCtx, key: CborValue) {
+    match key {
+        .Text(s) => {
+            if is_simple_path_ident(s) {
+                ctx.path_segs.push(".${s}")
+            } else {
+                ctx.path_segs.push("[\"${s}\"]")
+            }
+        },
+        .Uint(u) => ctx.path_segs.push("[${u}]"),
+        .Nint(arg) => ctx.path_segs.push("[${format_nint(arg)}]"),
+        _ => ctx.path_segs.push("[${key.describe()}]"),
+    }
+}
+
+priv fn is_simple_path_ident(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0u64 {
+        return false
+    }
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '@' || c == '$'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ctx_pop_seg(mut ctx: ValCtx) {
+    if !ctx.path_segs.is_empty() {
+        ctx.path_segs.truncate(ctx.path_segs.len() - 1u64)
+    }
+}
+
+priv fn ctx_pop_rule(mut ctx: ValCtx) {
+    if !ctx.rule_stack.is_empty() {
+        ctx.rule_stack.truncate(ctx.rule_stack.len() - 1u64)
+    }
+}
+
+priv fn ctx_pop_same_val(mut ctx: ValCtx) {
+    if !ctx.active_same_val.is_empty() {
+        ctx.active_same_val.truncate(ctx.active_same_val.len() - 1u64)
+    }
+}
+
+priv fn ctx_tick_step(mut ctx: ValCtx) fails { ValidationError } {
+    if ctx.steps_left == 0u64 {
+        fail ctx_err(ctx, .BacktrackLimitExceeded, "validation backtracking step limit (${MAX_BACKTRACK_STEPS}) exceeded")
+    }
+    ctx.steps_left -= 1u64
+}
+
+priv fn lookup_generic_binding(env: [GenericBinding], name: str) -> Option<Type1> {
+    let i: u64 = env.len
+    while i > 0u64 {
+        i -= 1u64
+        if env[i].name == name {
+            return .Some(env[i].arg.clone())
+        }
+    }
+    .None
+}
+
+// =============================================================================
+// Lexical Generic Parameter Substitution
+// =============================================================================
+
+priv fn subst_type1(t1: Type1, env: [GenericBinding], depth: u64) -> Type1 {
+    if env.len == 0u64 || depth >= MAX_DEPTH {
+        return t1.clone()
+    }
+    // If bare typename matches a generic param and has no op, substitute the full Type1 arg directly.
+    if t1.op.is_none() {
+        if t1.target is .Typename { name, socket: _, generic_args } {
+            if generic_args.is_empty() {
+                if lookup_generic_binding(env, name) is .Some(bound) {
+                    return bound
+                }
+            }
+        }
+    }
+    let new_target = subst_type2(t1.target, env, depth + 1u64)
+    let new_op: Option<TypeOp> = match t1.op {
+        .None => .None,
+        .Some(.Range { op, upper }) => .Some(.Range {
+            op,
+            upper: Box.new(subst_type2(upper.view(), env, depth + 1u64)),
+        }),
+        .Some(.Control { op, controller }) => .Some(.Control {
+            op,
+            controller: Box.new(subst_type2(controller.view(), env, depth + 1u64)),
+        }),
+    }
+    Type1 { target: move new_target, op: move new_op, span: t1.span }
+}
+
+priv fn subst_type_expr(te: TypeExpr, env: [GenericBinding], depth: u64) -> TypeExpr {
+    let out: Vec<Type1> = Vec.with_capacity(te.choices.len())
+    for i in 0u64..te.choices.len() {
+        out.push(subst_type1(te.choices[i], env, depth + 1u64))
+    }
+    TypeExpr { choices: move out, span: te.span }
+}
+
+priv fn subst_type2(t2: Type2, env: [GenericBinding], depth: u64) -> Type2 {
+    if env.len == 0u64 || depth >= MAX_DEPTH {
+        return t2.clone()
+    }
+    match t2 {
+        .Literal(_) => t2.clone(),
+        .Typename { name, socket, generic_args } => {
+            if generic_args.is_empty() {
+                if lookup_generic_binding(env, name) is .Some(bound) {
+                    if bound.op.is_none() {
+                        return bound.target
+                    }
+                    let cs: Vec<Type1> = Vec.new()
+                    let sp = bound.span
+                    cs.push(move bound)
+                    return .Parenthesized(Box.new(TypeExpr { choices: move cs, span: sp }))
+                }
+            }
+            let new_args: Vec<Type1> = Vec.with_capacity(generic_args.len())
+            for i in 0u64..generic_args.len() {
+                new_args.push(subst_type1(generic_args[i], env, depth + 1u64))
+            }
+            .Typename { name: name.clone(), socket, generic_args: move new_args }
+        },
+        .Parenthesized(inner) => .Parenthesized(Box.new(subst_type_expr(inner.view(), env, depth + 1u64))),
+        .Map(g) => .Map(subst_group(g, env, depth + 1u64)),
+        .Array(g) => .Array(subst_group(g, env, depth + 1u64)),
+        .Unwrap { name, socket, generic_args } => {
+            if generic_args.is_empty() {
+                if lookup_generic_binding(env, name) is .Some(bound) {
+                    if bound.op.is_none() {
+                        if bound.target is .Typename { name: bn, socket: bs, generic_args: ba } {
+                            return .Unwrap { name: bn.clone(), socket: bs, generic_args: ba.clone() }
+                        }
+                    }
+                }
+            }
+            let new_args: Vec<Type1> = Vec.with_capacity(generic_args.len())
+            for i in 0u64..generic_args.len() {
+                new_args.push(subst_type1(generic_args[i], env, depth + 1u64))
+            }
+            .Unwrap { name: name.clone(), socket, generic_args: move new_args }
+        },
+        .EnumGroup(g) => .EnumGroup(subst_group(g, env, depth + 1u64)),
+        .EnumRef { name, socket, generic_args } => {
+            let new_args: Vec<Type1> = Vec.with_capacity(generic_args.len())
+            for i in 0u64..generic_args.len() {
+                new_args.push(subst_type1(generic_args[i], env, depth + 1u64))
+            }
+            .EnumRef { name: name.clone(), socket, generic_args: move new_args }
+        },
+        .Tagged { major, constraint, inner } => {
+            let new_c: TagConstraint = match constraint {
+                .None => .None,
+                .Literal(n) => .Literal(n),
+                .Type(te) => .Type(Box.new(subst_type_expr(te.view(), env, depth + 1u64))),
+            }
+            let new_in: Option<Box<TypeExpr>> = match inner {
+                .None => .None,
+                .Some(te) => .Some(Box.new(subst_type_expr(te.view(), env, depth + 1u64))),
+            }
+            .Tagged { major, constraint: move new_c, inner: move new_in }
+        },
+    }
+}
+
+priv fn subst_group(g: Group, env: [GenericBinding], depth: u64) -> Group {
+    let choices: Vec<GroupChoice> = Vec.with_capacity(g.choices.len())
+    for i in 0u64..g.choices.len() {
+        choices.push(subst_group_choice(g.choices[i], env, depth + 1u64))
+    }
+    Group { choices: move choices, span: g.span }
+}
+
+priv fn subst_group_choice(gc: GroupChoice, env: [GenericBinding], depth: u64) -> GroupChoice {
+    let entries: Vec<GroupEntry> = Vec.with_capacity(gc.entries.len())
+    for i in 0u64..gc.entries.len() {
+        entries.push(subst_group_entry(gc.entries[i], env, depth + 1u64))
+    }
+    GroupChoice { entries: move entries, span: gc.span }
+}
+
+priv fn subst_group_entry(ge: GroupEntry, env: [GenericBinding], depth: u64) -> GroupEntry {
+    let new_kind: GroupEntryKind = match ge.kind {
+        .Member { key, value } => {
+            let new_key: MemberKey = match key {
+                .Bareword(n) => .Bareword(n.clone()),
+                .Value(lit) => .Value(lit.clone()),
+                .Type1 { key_type, is_cut } => .Type1 {
+                    key_type: Box.new(subst_type1(key_type.view(), env, depth + 1u64)),
+                    is_cut,
+                },
+            }
+            .Member { key: move new_key, value: subst_type_expr(value, env, depth + 1u64) }
+        },
+        .ValueType(te) => .ValueType(subst_type_expr(te, env, depth + 1u64)),
+        .InlineGroup(g) => .InlineGroup(subst_group(g, env, depth + 1u64)),
+    }
+    GroupEntry { occur: ge.occur, kind: move new_kind, span: ge.span }
+}
+
+// =============================================================================
+// Type Expression Validation
+// =============================================================================
+
+priv fn validate_type_expr(
+    c: CompiledCddl,
+    te: TypeExpr,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    if depth >= MAX_DEPTH {
+        fail ctx_err(ctx, .MaxDepthExceeded, "validation nesting depth exceeded ${MAX_DEPTH}")
+    }
+    if te.choices.is_empty() {
+        fail ctx_err(ctx, .ChoiceFailed, "empty type choice matches no value")
+    }
+    if te.choices.len() == 1u64 {
+        validate_type1(c, te.choices[0], val, mut ctx, depth)?
+        return
+    }
+    let last_err: Option<ValidationError> = .None
+    for i in 0u64..te.choices.len() {
+        let ok: bool = try {
+            validate_type1(c, te.choices[i], val, mut ctx, depth)?
+            true
+        } catch {
+            ValidationError { path, rule, kind, message } => {
+                if kind is .BacktrackLimitExceeded {
+                    fail ValidationError { path, rule, kind, message }
+                }
+                last_err = .Some(ValidationError { path, rule, kind, message })
+                false
+            },
+        }
+        if ok {
+            return
+        }
+    }
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail ctx_err(ctx, .ChoiceFailed, "value ${val.describe()} matched none of the type choices"),
+    }
+}
+
+priv fn validate_type1(
+    c: CompiledCddl,
+    t1: Type1,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    if depth >= MAX_DEPTH {
+        fail ctx_err(ctx, .MaxDepthExceeded, "validation nesting depth exceeded ${MAX_DEPTH}")
+    }
+    match t1.op {
+        .None => validate_type2(c, t1.target, val, mut ctx, depth)?,
+        .Some(.Range { op, upper }) => {
+            validate_range(c, t1.target, op, upper.view(), val, mut ctx, depth)?
+        },
+        .Some(.Control { op, controller }) => {
+            validate_control(c, t1.target, op, controller.view(), val, mut ctx, depth)?
+        },
+    }
+}
+
+priv fn validate_type2(
+    c: CompiledCddl,
+    t2: Type2,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    if depth >= MAX_DEPTH {
+        fail ctx_err(ctx, .MaxDepthExceeded, "validation nesting depth exceeded ${MAX_DEPTH}")
+    }
+    match t2 {
+        .Literal(lit) => validate_literal(lit, val, ctx)?,
+        .Typename { name, socket, generic_args } => {
+            validate_named_type(c, name, socket, generic_args.view_of(), val, mut ctx, depth)?
+        },
+        .Parenthesized(inner) => validate_type_expr(c, inner.view(), val, mut ctx, depth + 1u64)?,
+        .Map(g) => validate_map(c, g, val, mut ctx, depth + 1u64)?,
+        .Array(g) => validate_array(c, g, val, mut ctx, depth + 1u64)?,
+        .Unwrap { name, socket, generic_args } => {
+            // Standalone `~T` in type position resolves to the unwrapped group (only valid in map/array).
+            let resolved_opt = resolve_unwrap_group(c, name, socket, generic_args.view_of(), ctx, depth)
+            match resolved_opt {
+                .Some(g) => match val {
+                    .Map(_) => validate_map(c, g, val, mut ctx, depth + 1u64)?,
+                    .Array(_) => validate_array(c, g, val, mut ctx, depth + 1u64)?,
+                    _ => fail ctx_err(ctx, .UnwrapFailed, "cannot match unwrapped '${name}' against ${val.describe()}"),
+                },
+                .None => fail ctx_err(ctx, .UnwrapFailed, "cannot unwrap '${name}' (not a map or array type)"),
+            }
+        },
+        .EnumGroup(g) => validate_enum_group(c, g, val, mut ctx, depth + 1u64)?,
+        .EnumRef { name, socket, generic_args } => {
+            validate_enum_ref(c, name, socket, generic_args.view_of(), val, mut ctx, depth + 1u64)?
+        },
+        .Tagged { major, constraint, inner } => {
+            validate_tagged(c, major, constraint, inner, val, mut ctx, depth + 1u64)?
+        },
+    }
+}
+
+priv fn validate_literal(lit: Literal, val: CborValue, ctx: ValCtx) fails { ValidationError } {
+    let ok: bool = match lit {
+        .Uint(u) => if val is .Uint(vu) { u == vu } else { false },
+        .Nint(arg) => if val is .Nint(va) { arg == va } else { false },
+        .Float(f) => match val {
+            .Float { value, width: _ } => if f.is_nan() { value.is_nan() } else { f == value },
+            _ => false,
+        },
+        .Text(s) => if val is .Text(vs) { s == vs } else { false },
+        .Bytes { kind: _, data } => if val is .Bytes(vb) { std.bytes.eq(data.view_of(), vb.view_of()) } else { false },
+    }
+    if !ok {
+        fail ctx_err(ctx, .ValueMismatch, "expected ${format_literal(lit)}, got ${val.describe()}")
+    }
+}
+
+priv fn validate_named_type(
+    c: CompiledCddl,
+    name: str,
+    socket: SocketPlug,
+    generic_args: [Type1],
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    // 1. Check lexical generic parameter bindings first
+    if generic_args.len == 0u64 {
+        if lookup_generic_binding(ctx.env.view_of(), name) is .Some(bound_t1) {
+            validate_type1(c, bound_t1, val, mut ctx, depth + 1u64)?
+            return
+        }
+    }
+
+    // 2. Check user-defined compiled rules (allows shadowing prelude per RFC 8610)
+    let rule_opt: Option<CompiledRule> = match c.rules.get_view_str(name) {
+        .Some(r) => .Some(r.to_owned()),
+        .None => .None,
+    }
+    if rule_opt is .Some(rule) {
+        match rule {
+            .Type { params, choices } => {
+                if params.len() != generic_args.len {
+                    fail ctx_err(
+                        ctx,
+                        .GenericArityMismatch,
+                        "rule '${name}' expects ${params.len()} generic argument(s), got ${generic_args.len}",
+                    )
+                }
+                // Cycle guard for zero-progress non-generic left recursion (`a = a / int`)
+                let tracked_cycle: bool = params.is_empty()
+                if tracked_cycle {
+                    for i in 0u64..ctx.active_same_val.len() {
+                        if ctx.active_same_val[i] == name {
+                            fail ctx_err(ctx, .ChoiceFailed, "recursive cycle on rule '${name}'")
+                        }
+                    }
+                    ctx.active_same_val.push(name.clone())
+                }
+                let new_env: Vec<GenericBinding> = Vec.with_capacity(params.len())
+                for i in 0u64..params.len() {
+                    let sub_arg = subst_type1(generic_args[i], ctx.env.view_of(), 0u64)
+                    new_env.push(GenericBinding { name: params[i].clone(), arg: move sub_arg })
+                }
+                let old_env: Vec<GenericBinding> = std.mem.replace(mut ctx.env, move new_env)
+                ctx.rule_stack.push(name.clone())
+                let res: Result<(), ValidationError> = try {
+                    let te = TypeExpr { choices: move choices, span: Span.empty() }
+                    validate_type_expr(c, te, val, mut ctx, depth + 1u64)?
+                    Result.Ok(())
+                } catch {
+                    ValidationError { path, rule: rname, kind, message } => {
+                        Result.Err(ValidationError { path, rule: rname, kind, message })
+                    },
+                }
+                ctx_pop_rule(mut ctx)
+                ctx.env = move old_env
+                if tracked_cycle {
+                    ctx_pop_same_val(mut ctx)
+                }
+                match res {
+                    .Ok(_) => return,
+                    .Err(e) => fail e,
+                }
+            },
+            .Group { .. } => {
+                fail ctx_err(ctx, .TypeMismatch, "group rule '${name}' cannot be used directly as a value type")
+            },
+        }
+    }
+
+    // 3. Standard RFC 8610 prelude
+    if generic_args.len == 0u64 {
+        if PreludeType.from_name(name) is .Some(pt) {
+            if match_prelude(pt, val, ctx.mode) {
+                return
+            }
+            fail ctx_err(ctx, .TypeMismatch, "expected type ${name}, got ${val.describe()}")
+        }
+    }
+
+    // 4. Undefined type socket (`$socket` with no plugs) matches nothing per RFC 8610 §3.9
+    if socket is .Type {
+        fail ctx_err(ctx, .ChoiceFailed, "unplugged type socket '${name}' matches no value")
+    }
+
+    fail ctx_err(ctx, .UndefinedRule, "undefined CDDL rule '${name}'")
+}
+
+// =============================================================================
+// CBOR Tags & Major Types (`#`, `#6.32(tstr)`, `#7.25`, `#6.<T>(any)`)
+// =============================================================================
+
+priv fn validate_tagged(
+    c: CompiledCddl,
+    major: Option<u8>,
+    constraint: TagConstraint,
+    inner: Option<Box<TypeExpr>>,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    match major {
+        .None => {
+            if inner is .Some(te) {
+                validate_type_expr(c, te.view(), val, mut ctx, depth)?
+            }
+            return
+        },
+        .Some(6u8) => {
+            if ctx.mode is .Json {
+                fail ctx_err(ctx, .TagMismatch, "CBOR tag #6 cannot match untagged JSON value ${val.describe()}")
+            }
+            let .Tag { tag, value } = val else {
+                fail ctx_err(ctx, .TagMismatch, "expected CBOR tag (#6), got ${val.describe()}")
+            }
+            match constraint {
+                .None => {},
+                .Literal(expected_tag) => {
+                    if tag != expected_tag {
+                        fail ctx_err(ctx, .TagMismatch, "expected CBOR tag #6.${expected_tag}, got #6.${tag}")
+                    }
+                },
+                .Type(cte) => {
+                    let saved_active: Vec<str> = std.mem.replace(mut ctx.active_same_val, Vec.new())
+                    let res: Result<(), ValidationError> = try {
+                        validate_type_expr(c, cte.view(), CborValue.Uint(tag), mut ctx, depth)?
+                        Result.Ok(())
+                    } catch {
+                        ValidationError { path, rule, kind, message } => {
+                            Result.Err(ValidationError { path, rule, kind, message })
+                        },
+                    }
+                    ctx.active_same_val = move saved_active
+                    match res {
+                        .Ok(_) => {},
+                        .Err(e) => fail e,
+                    }
+                },
+            }
+            if inner is .Some(ite) {
+                let saved_active: Vec<str> = std.mem.replace(mut ctx.active_same_val, Vec.new())
+                let res: Result<(), ValidationError> = try {
+                    validate_type_expr(c, ite.view(), value.view(), mut ctx, depth)?
+                    Result.Ok(())
+                } catch {
+                    ValidationError { path, rule, kind, message } => {
+                        Result.Err(ValidationError { path, rule, kind, message })
+                    },
+                }
+                ctx.active_same_val = move saved_active
+                match res {
+                    .Ok(_) => {},
+                    .Err(e) => fail e,
+                }
+            }
+            return
+        },
+        .Some(7u8) => {
+            if val.major_type() != 7u8 {
+                fail ctx_err(ctx, .TagMismatch, "expected CBOR major type 7, got ${val.describe()}")
+            }
+            match constraint {
+                .None => return,
+                .Literal(head) => {
+                    let ok: bool = match val {
+                        .Bool(b) => (head == 20u64 && !b) || (head == 21u64 && b),
+                        .Null => head == 22u64,
+                        .Undefined => head == 23u64,
+                        .Simple(s) => s.to_u64() == head,
+                        .Float { value, width: _ } => {
+                            if head == 25u64 { f64_fits_f16(value) }
+                            else if head == 26u64 { f64_fits_f32(value) }
+                            else { head == 27u64 }
+                        },
+                        _ => false,
+                    }
+                    if !ok {
+                        fail ctx_err(ctx, .TagMismatch, "expected #7.${head}, got ${val.describe()}")
+                    }
+                    return
+                },
+                .Type(_) => fail ctx_err(ctx, .TagMismatch, "type constraint not supported on major type 7"),
+            }
+        },
+        .Some(m) => {
+            if val.major_type() != m {
+                fail ctx_err(ctx, .TagMismatch, "expected CBOR major type #${m}, got ${val.describe()}")
+            }
+            match constraint {
+                .None => {},
+                .Literal(n) => {
+                    let ok: bool = match val {
+                        .Uint(u) => u == n || cbor_head_ai(u) == n,
+                        .Nint(arg) => arg == n || cbor_head_ai(arg) == n,
+                        .Bytes(bs) => bs.len() == n || cbor_head_ai(bs.len()) == n,
+                        .Text(s) => s.len() == n || cbor_head_ai(s.len()) == n,
+                        .Array(items) => items.len() == n || cbor_head_ai(items.len()) == n,
+                        .Map(entries) => entries.len() == n || cbor_head_ai(entries.len()) == n,
+                        _ => false,
+                    }
+                    if !ok {
+                        fail ctx_err(ctx, .TagMismatch, "expected #${m}.${n}, got ${val.describe()}")
+                    }
+                },
+                .Type(_) => {},
+            }
+        },
+    }
+}
+
+priv fn cbor_head_ai(n: u64) -> u64 {
+    if n < 24u64 { n }
+    else if n <= 0xffu64 { 24u64 }
+    else if n <= 0xffffu64 { 25u64 }
+    else if n <= 0xffff_ffffu64 { 26u64 }
+    else { 27u64 }
+}
+
+// =============================================================================
+// Ranges (`..` inclusive, `...` exclusive)
+// =============================================================================
+
+priv fn validate_range(
+    c: CompiledCddl,
+    lower_t2: Type2,
+    op: RangeOp,
+    upper_t2: Type2,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    let lo_opt = resolve_const_num(c, lower_t2, ctx, depth)
+    let hi_opt = resolve_const_num(c, upper_t2, ctx, depth)
+    let .Some(lo) = lo_opt else {
+        fail ctx_err(ctx, .RangeViolation, "range lower bound did not resolve to a numeric literal")
+    }
+    let .Some(hi) = hi_opt else {
+        fail ctx_err(ctx, .RangeViolation, "range upper bound did not resolve to a numeric literal")
+    }
+    // RFC 8610 §2.2.2.1: integer range matches ONLY integers; float range matches ONLY floats!
+    let lo_is_float: bool = lo is .Float(_)
+    let hi_is_float: bool = hi is .Float(_)
+    if lo_is_float != hi_is_float {
+        fail ctx_err(ctx, .RangeViolation, "range endpoints must both be integers or both be floats")
+    }
+    let vnum: NumVal = if lo_is_float {
+        match val {
+            .Float { value, width: _ } => .Float(value),
+            _ => fail ctx_err(ctx, .RangeViolation, "expected float in range, got ${val.describe()}"),
+        }
+    } else {
+        match val {
+            .Uint(u) => .Uint(u),
+            .Nint(arg) => .Nint(arg),
+            _ => fail ctx_err(ctx, .RangeViolation, "expected integer in range, got ${val.describe()}"),
+        }
+    }
+    let cmp_lo = num_cmp(vnum, lo)
+    let cmp_hi = num_cmp(vnum, hi)
+    let ge_lo: bool = match cmp_lo {
+        .Some(.Greater) | .Some(.Equal) => true,
+        _ => false,
+    }
+    let ok_hi: bool = match (op, cmp_hi) {
+        (.Inclusive, .Some(.Less)) | (.Inclusive, .Some(.Equal)) => true,
+        (.Exclusive, .Some(.Less)) => true,
+        _ => false,
+    }
+    if !(ge_lo && ok_hi) {
+        let sym: str = if op is .Inclusive { ".." } else { "..." }
+        fail ctx_err(ctx, .RangeViolation, "value ${val.describe()} outside range (${sym})")
+    }
+}
+
+priv fn resolve_const_num(c: CompiledCddl, t2: Type2, ctx: ValCtx, depth: u64) -> Option<NumVal> {
+    if depth >= MAX_DEPTH {
+        return .None
+    }
+    match t2 {
+        .Literal(.Uint(u)) => .Some(.Uint(u)),
+        .Literal(.Nint(arg)) => .Some(.Nint(arg)),
+        .Literal(.Float(f)) => .Some(.Float(f)),
+        .Parenthesized(te) => {
+            if te.view().choices.len() == 1u64 {
+                resolve_const_num_t1(c, te.view().choices[0], ctx, depth + 1u64)
+            } else {
+                .None
+            }
+        },
+        .Typename { name, socket: _, generic_args } => {
+            if generic_args.is_empty() {
+                if lookup_generic_binding(ctx.env.view_of(), name) is .Some(bound) {
+                    return resolve_const_num_t1(c, bound, ctx, depth + 1u64)
+                }
+            }
+            let r_opt: Option<CompiledRule> = match c.rules.get_view_str(name) {
+                .Some(r) => .Some(r.to_owned()),
+                .None => .None,
+            }
+            match r_opt {
+                .Some(.Type { params, choices }) if params.is_empty() && choices.len() == 1u64 => {
+                    resolve_const_num_t1(c, choices[0], ctx, depth + 1u64)
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn resolve_const_num_t1(c: CompiledCddl, t1: Type1, ctx: ValCtx, depth: u64) -> Option<NumVal> {
+    match t1.op {
+        .None => resolve_const_num(c, t1.target, ctx, depth + 1u64),
+        .Some(.Control { op: .Plus, controller }) => {
+            let a = resolve_const_num(c, t1.target, ctx, depth + 1u64)?
+            let b = resolve_const_num(c, controller.view(), ctx, depth + 1u64)?
+            add_num_vals(a, b)
+        },
+        _ => .None,
+    }
+}
+
+priv fn add_num_vals(a: NumVal, b: NumVal) -> Option<NumVal> {
+    match (a, b) {
+        (.Uint(au), .Uint(bu)) => {
+            if au <= 0xffff_ffff_ffff_ffffu64 - bu {
+                .Some(.Uint(au + bu))
+            } else {
+                .None
+            }
+        },
+        (.Uint(au), .Nint(ba)) => {
+            // au + (-1 - ba)
+            if ba == 0xffff_ffff_ffff_ffffu64 {
+                // au - 2^64
+                if au == 0u64 { .Some(.Nint(ba)) } else { .Some(.Nint(ba - au)) }
+            } else {
+                let mag: u64 = ba + 1u64
+                if au >= mag { .Some(.Uint(au - mag)) } else { .Some(.Nint(mag - au - 1u64)) }
+            }
+        },
+        (.Nint(aa), .Uint(bu)) => add_num_vals(.Uint(bu), .Nint(aa)),
+        (.Nint(aa), .Nint(ba)) => {
+            // (-1 - aa) + (-1 - ba) = -1 - (aa + ba + 1)
+            if aa <= 0xffff_ffff_ffff_fffeu64 - ba {
+                .Some(.Nint(aa + ba + 1u64))
+            } else {
+                .None
+            }
+        },
+        (.Float(af), .Float(bf)) => .Some(.Float(af + bf)),
+        (.Float(af), .Uint(bu)) => .Some(.Float(af + bu.to_f64())),
+        (.Uint(au), .Float(bf)) => .Some(.Float(au.to_f64() + bf)),
+        (.Float(af), .Nint(ba)) => .Some(.Float(af - (ba.to_f64() + 1.0f64))),
+        (.Nint(aa), .Float(bf)) => .Some(.Float(bf - (aa.to_f64() + 1.0f64))),
+    }
+}
+
+// =============================================================================
+// Control Operators (RFC 8610 + RFC 9165 + RFC 9485 + RFC 9741)
+// =============================================================================
+
+priv fn validate_control(
+    c: CompiledCddl,
+    target: Type2,
+    op: ControlOp,
+    controller: Type2,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    // `.plus`, `.cat`, `.det` construct a derived literal/type from target + controller first.
+    if op is .Plus {
+        let a_opt = resolve_const_num(c, target, ctx, depth)
+        let b_opt = resolve_const_num(c, controller, ctx, depth)
+        match (a_opt, b_opt) {
+            (.Some(a), .Some(b)) => {
+                let sum_opt = add_num_vals(a, b)
+                match sum_opt {
+                    .Some(sum) => {
+                        let lit: Literal = match sum {
+                            .Uint(u) => .Uint(u),
+                            .Nint(arg) => .Nint(arg),
+                            .Float(f) => .Float(f),
+                        }
+                        validate_literal(lit, val, ctx)?
+                        return
+                    },
+                    .None => fail ctx_err(ctx, .ControlFailed, ".plus arithmetic overflow"),
+                }
+            },
+            _ => fail ctx_err(ctx, .ControlFailed, ".plus operands must resolve to numeric values"),
+        }
+    }
+    if op is .Cat | .Det {
+        let dedent: bool = op is .Det
+        let res_opt = eval_cat_det(c, target, controller, dedent, ctx, depth)
+        match res_opt {
+            .Some(lit) => {
+                validate_literal(lit, val, ctx)?
+                return
+            },
+            .None => fail ctx_err(ctx, .ControlFailed, "${ControlOp.as_str(op)} operands must resolve to text/byte string literals"),
+        }
+    }
+
+    // All standard control operators refine `target`: first validate `val` matches `target`.
+    validate_type2(c, target, val, mut ctx, depth + 1u64)?
+
+    match op {
+        .Size => validate_ctrl_size(c, controller, val, mut ctx, depth + 1u64)?,
+        .Bits => validate_ctrl_bits(c, controller, val, mut ctx, depth + 1u64)?,
+        .Regexp | .Pcre | .Iregexp => {
+            validate_ctrl_regexp(c, controller, val, op is .Iregexp, mut ctx, depth + 1u64)?
+        },
+        .Cbor => validate_ctrl_cbor(c, controller, val, mut ctx, depth + 1u64)?,
+        .Cborseq => validate_ctrl_cborseq(c, controller, val, mut ctx, depth + 1u64)?,
+        .Within | .And => validate_type2(c, controller, val, mut ctx, depth + 1u64)?,
+        .Lt | .Le | .Gt | .Ge => {
+            validate_ctrl_cmp(c, op, controller, val, ctx, depth + 1u64)?
+        },
+        .Eq => validate_type2(c, controller, val, mut ctx, depth + 1u64)?,
+        .Ne => {
+            let matched: bool = try {
+                validate_type2(c, controller, val, mut ctx, depth + 1u64)?
+                true
+            } catch {
+                ValidationError { kind, path, rule, message } => {
+                    if kind is .BacktrackLimitExceeded {
+                        fail ValidationError { path, rule, kind, message }
+                    }
+                    false
+                },
+            }
+            if matched {
+                fail ctx_err(ctx, .ControlFailed, "value ${val.describe()} violated .ne constraint")
+            }
+        },
+        .Default | .Feature | .Abnf | .Abnfb | .B32 | .H32 | .B45 | .Printf | .Join | .Bitfield => {
+            // Informative/advisory controls (`.default`, `.feature`) or non-restricting fallback
+            return
+        },
+        .Hex | .Hexlc | .Hexuc => validate_ctrl_hex(c, op, controller, val, mut ctx, depth + 1u64)?,
+        .B64u | .B64c | .B64uSloppy | .B64cSloppy => {
+            validate_ctrl_b64(c, op, controller, val, mut ctx, depth + 1u64)?
+        },
+        .Base10 => validate_ctrl_base10(c, controller, val, mut ctx, depth + 1u64)?,
+        .Json => validate_ctrl_json(c, controller, val, mut ctx, depth + 1u64)?,
+        .Plus | .Cat | .Det => {},
+    }
+}
+
+priv fn validate_ctrl_size(
+    c: CompiledCddl,
+    controller: Type2,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    match val {
+        .Text(s) => {
+            let ok: bool = try {
+                validate_type2(c, controller, CborValue.Uint(s.len()), mut ctx, depth)?
+                true
+            } catch {
+                ValidationError { .. } => false,
+            }
+            if !ok {
+                fail ctx_err(ctx, .SizeViolation, "text string byte length ${s.len()} violates .size constraint")
+            }
+        },
+        .Bytes(bs) => {
+            let ok: bool = try {
+                validate_type2(c, controller, CborValue.Uint(bs.len()), mut ctx, depth)?
+                true
+            } catch {
+                ValidationError { .. } => false,
+            }
+            if !ok {
+                fail ctx_err(ctx, .SizeViolation, "byte string length ${bs.len()} violates .size constraint")
+            }
+        },
+        .Uint(u) => {
+            // RFC 8610 §3.8.1: uint .size N means 0 <= u < 256^N.
+            let needed: u64 = min_bytes_for_uint(u)
+            let ok: bool = false
+            // Fast path when controller resolves to a literal unsigned integer N
+            if resolve_const_num(c, controller, ctx, depth) is .Some(.Uint(n)) {
+                ok = n >= needed
+            } else {
+                // Range or choice controller: check if any valid k >= needed satisfies controller
+                let k: u64 = needed
+                while k <= 8u64 {
+                    let matched: bool = try {
+                        validate_type2(c, controller, CborValue.Uint(k), mut ctx, depth)?
+                        true
+                    } catch {
+                        ValidationError { .. } => false,
+                    }
+                    if matched {
+                        ok = true
+                        break
+                    }
+                    k += 1u64
+                }
+            }
+            if !ok {
+                fail ctx_err(ctx, .SizeViolation, "uint ${u} (requires ${needed} bytes) violates .size constraint")
+            }
+        },
+        _ => fail ctx_err(ctx, .SizeViolation, ".size control applies only to tstr, bstr, or uint (got ${val.describe()})"),
+    }
+}
+
+priv fn min_bytes_for_uint(u: u64) -> u64 {
+    if u == 0u64 { 0u64 }
+    else if u <= 0xffu64 { 1u64 }
+    else if u <= 0xffffu64 { 2u64 }
+    else if u <= 0xff_ffffu64 { 3u64 }
+    else if u <= 0xffff_ffffu64 { 4u64 }
+    else if u <= 0xff_ffff_ffffu64 { 5u64 }
+    else if u <= 0xffff_ffff_ffffu64 { 6u64 }
+    else if u <= 0xff_ffff_ffff_ffffu64 { 7u64 }
+    else { 8u64 }
+}
+
+priv fn validate_ctrl_bits(
+    c: CompiledCddl,
+    controller: Type2,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    match val {
+        .Uint(u) => {
+            for bit in 0u64..64u64 {
+                if ((u >> bit) & 1u64) != 0u64 {
+                    let ok: bool = try {
+                        validate_type2(c, controller, CborValue.Uint(bit), mut ctx, depth)?
+                        true
+                    } catch {
+                        ValidationError { .. } => false,
+                    }
+                    if !ok {
+                        fail ctx_err(ctx, .BitsViolation, "bit ${bit} set in uint ${u} violates .bits constraint")
+                    }
+                }
+            }
+        },
+        .Bytes(bs) => {
+            for i in 0u64..bs.len() {
+                let byte_v: u8 = bs[i]
+                if byte_v == 0u8 {
+                    continue
+                }
+                for b in 0u64..8u64 {
+                    if ((byte_v.to_u64() >> b) & 1u64) != 0u64 {
+                        let bit_idx: u64 = i * 8u64 + b
+                        let ok: bool = try {
+                            validate_type2(c, controller, CborValue.Uint(bit_idx), mut ctx, depth)?
+                            true
+                        } catch {
+                            ValidationError { .. } => false,
+                        }
+                        if !ok {
+                            fail ctx_err(ctx, .BitsViolation, "bit ${bit_idx} set in bstr violates .bits constraint")
+                        }
+                    }
+                }
+            }
+        },
+        _ => fail ctx_err(ctx, .BitsViolation, ".bits control applies only to uint or bstr (got ${val.describe()})"),
+    }
+}
+
+priv fn validate_ctrl_regexp(
+    c: CompiledCddl,
+    controller: Type2,
+    val: CborValue,
+    full_match: bool,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    let .Text(text) = val else {
+        fail ctx_err(ctx, .PatternMismatch, ".regexp/.pcre control applies only to text strings (got ${val.describe()})")
+    }
+    let patterns: Vec<str> = Vec.new()
+    collect_text_literals(c, controller, ctx, depth, mut patterns)
+    if patterns.is_empty() {
+        fail ctx_err(ctx, .InvalidPattern, ".regexp/.pcre controller must resolve to a text string pattern")
+    }
+    for i in 0u64..patterns.len() {
+        let pat = patterns[i]
+        match eval_regex_match(pat, text, full_match) {
+            .Some(true) => return,
+            .Some(false) => {},
+            .None => fail ctx_err(ctx, .InvalidPattern, "invalid regular expression '${pat}'"),
+        }
+    }
+    fail ctx_err(ctx, .PatternMismatch, "text \"${text}\" did not match regular expression")
+}
+
+priv fn collect_text_literals(c: CompiledCddl, t2: Type2, ctx: ValCtx, depth: u64, mut out: Vec<str>) {
+    if depth >= MAX_DEPTH {
+        return
+    }
+    match t2 {
+        .Literal(.Text(s)) => out.push(s.clone()),
+        .Parenthesized(te) => {
+            for i in 0u64..te.view().choices.len() {
+                if te.view().choices[i].op.is_none() {
+                    collect_text_literals(c, te.view().choices[i].target, ctx, depth + 1u64, mut out)
+                }
+            }
+        },
+        .Typename { name, socket: _, generic_args } => {
+            if generic_args.is_empty() {
+                if lookup_generic_binding(ctx.env.view_of(), name) is .Some(bound) {
+                    if bound.op.is_none() {
+                        collect_text_literals(c, bound.target, ctx, depth + 1u64, mut out)
+                        return
+                    }
+                }
+            }
+            if c.rules.get_view_str(name) is .Some(r) {
+                let r_owned = r.to_owned()
+                if r_owned is .Type { params, choices } {
+                    if params.is_empty() {
+                        for i in 0u64..choices.len() {
+                            if choices[i].op.is_none() {
+                                collect_text_literals(c, choices[i].target, ctx, depth + 1u64, mut out)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn validate_ctrl_cbor(
+    c: CompiledCddl,
+    controller: Type2,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    let .Bytes(raw) = val else {
+        fail ctx_err(ctx, .ControlFailed, ".cbor control requires a byte string (got ${val.describe()})")
+    }
+    let decoded = try { decode_cbor(raw.view_of())? } catch {
+        CborDecodeError { byte_offset, message, .. } => fail ctx_err(
+            ctx,
+            .CborDecodeError,
+            ".cbor embedded bytes failed to decode at byte ${byte_offset}: ${message}",
+        ),
+    }
+    let old_mode = ctx.mode
+    let saved_active: Vec<str> = std.mem.replace(mut ctx.active_same_val, Vec.new())
+    ctx.mode = .Cbor
+    let res: Result<(), ValidationError> = try {
+        validate_type2(c, controller, decoded, mut ctx, depth)?
+        Result.Ok(())
+    } catch {
+        ValidationError { path, rule, kind, message } => {
+            Result.Err(ValidationError { path, rule, kind, message })
+        },
+    }
+    ctx.mode = old_mode
+    ctx.active_same_val = move saved_active
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn validate_ctrl_cborseq(
+    c: CompiledCddl,
+    controller: Type2,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    let .Bytes(raw) = val else {
+        fail ctx_err(ctx, .ControlFailed, ".cborseq control requires a byte string (got ${val.describe()})")
+    }
+    let items = try { decode_cbor_sequence(raw.view_of())? } catch {
+        CborDecodeError { byte_offset, message, .. } => fail ctx_err(
+            ctx,
+            .CborDecodeError,
+            ".cborseq embedded bytes failed to decode at byte ${byte_offset}: ${message}",
+        ),
+    }
+    let old_mode = ctx.mode
+    let saved_active: Vec<str> = std.mem.replace(mut ctx.active_same_val, Vec.new())
+    ctx.mode = .Cbor
+    let res: Result<(), ValidationError> = try {
+        validate_type2(c, controller, CborValue.Array(move items), mut ctx, depth)?
+        Result.Ok(())
+    } catch {
+        ValidationError { path, rule, kind, message } => {
+            Result.Err(ValidationError { path, rule, kind, message })
+        },
+    }
+    ctx.mode = old_mode
+    ctx.active_same_val = move saved_active
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn validate_ctrl_cmp(
+    c: CompiledCddl,
+    op: ControlOp,
+    controller: Type2,
+    val: CborValue,
+    ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    let vnum: NumVal = match val {
+        .Uint(u) => .Uint(u),
+        .Nint(arg) => .Nint(arg),
+        .Float { value, width: _ } => .Float(value),
+        _ => fail ctx_err(ctx, .ControlFailed, "${ControlOp.as_str(op)} requires numeric value, got ${val.describe()}"),
+    }
+    let bound_opt = resolve_const_num(c, controller, ctx, depth)
+    let .Some(bound) = bound_opt else {
+        fail ctx_err(ctx, .ControlFailed, "${ControlOp.as_str(op)} controller must resolve to a numeric value")
+    }
+    let ord_opt = num_cmp(vnum, bound)
+    let ok: bool = match (op, ord_opt) {
+        (.Lt, .Some(.Less)) => true,
+        (.Le, .Some(.Less)) | (.Le, .Some(.Equal)) => true,
+        (.Gt, .Some(.Greater)) => true,
+        (.Ge, .Some(.Greater)) | (.Ge, .Some(.Equal)) => true,
+        _ => false,
+    }
+    if !ok {
+        fail ctx_err(ctx, .ControlFailed, "value ${val.describe()} failed ${ControlOp.as_str(op)} constraint")
+    }
+}
+
+priv fn validate_ctrl_hex(
+    c: CompiledCddl,
+    op: ControlOp,
+    controller: Type2,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    let .Text(s) = val else {
+        fail ctx_err(ctx, .ControlFailed, "${ControlOp.as_str(op)} requires text string")
+    }
+    let bytes: [u8] = s
+    if (bytes.len & 1u64) != 0u64 {
+        fail ctx_err(ctx, .ControlFailed, "${ControlOp.as_str(op)} requires even-length hex string")
+    }
+    let out: Vec<u8> = Vec.with_capacity(bytes.len / 2u64)
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let c0: u8 = bytes[i]
+        let c1: u8 = bytes[i + 1u64]
+        if op is .Hexlc {
+            if (c0 >= 'A' && c0 <= 'F') || (c1 >= 'A' && c1 <= 'F') {
+                fail ctx_err(ctx, .ControlFailed, ".hexlc forbids uppercase hex digits")
+            }
+        }
+        if op is .Hexuc {
+            if (c0 >= 'a' && c0 <= 'f') || (c1 >= 'a' && c1 <= 'f') {
+                fail ctx_err(ctx, .ControlFailed, ".hexuc forbids lowercase hex digits")
+            }
+        }
+        let h0 = hex_val(c0) ?? fail ctx_err(ctx, .ControlFailed, "invalid hex character in ${ControlOp.as_str(op)}")
+        let h1 = hex_val(c1) ?? fail ctx_err(ctx, .ControlFailed, "invalid hex character in ${ControlOp.as_str(op)}")
+        out.push((h0 << 4u8) | h1)
+        i += 2u64
+    }
+    validate_type2(c, controller, CborValue.Bytes(move out), mut ctx, depth)?
+}
+
+priv fn validate_ctrl_b64(
+    c: CompiledCddl,
+    op: ControlOp,
+    controller: Type2,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    let .Text(s) = val else {
+        fail ctx_err(ctx, .ControlFailed, "${ControlOp.as_str(op)} requires text string")
+    }
+    let url_only: bool = op is .B64u | .B64uSloppy
+    let std_only: bool = op is .B64c | .B64cSloppy
+    let decoded = decode_base64_strict(s, url_only, std_only, true)
+    match decoded {
+        .Some(bs) => validate_type2(c, controller, CborValue.Bytes(move bs), mut ctx, depth)?,
+        .None => fail ctx_err(ctx, .ControlFailed, "invalid base64 data for ${ControlOp.as_str(op)}"),
+    }
+}
+
+priv fn validate_ctrl_base10(
+    c: CompiledCddl,
+    controller: Type2,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    let .Text(s) = val else {
+        fail ctx_err(ctx, .ControlFailed, ".base10 requires text string")
+    }
+    let b: [u8] = s
+    if b.len == 0u64 {
+        fail ctx_err(ctx, .ControlFailed, "empty string in .base10")
+    }
+    let parsed: CborValue = if b[0] == '-' {
+        if b.len < 2u64 || (b.len > 2u64 && b[1] == '0') || s == "-0" {
+            fail ctx_err(ctx, .ControlFailed, "invalid .base10 integer '${s}'")
+        }
+        let mag = parse_decimal_u64(b, 1u64, b.len) ?? fail ctx_err(ctx, .ControlFailed, "invalid .base10 integer '${s}'")
+        CborValue.Nint(mag - 1u64)
+    } else {
+        if b.len > 1u64 && b[0] == '0' {
+            fail ctx_err(ctx, .ControlFailed, "leading zero in .base10 integer '${s}'")
+        }
+        let u = parse_decimal_u64(b, 0u64, b.len) ?? fail ctx_err(ctx, .ControlFailed, "invalid .base10 integer '${s}'")
+        CborValue.Uint(u)
+    }
+    validate_type2(c, controller, parsed, mut ctx, depth)?
+}
+
+priv fn validate_ctrl_json(
+    c: CompiledCddl,
+    controller: Type2,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    let json_text: str = match val {
+        .Text(s) => s.clone(),
+        .Bytes(bs) => try { std.text.from_utf8_slice(bs.view_of())? } catch {
+            std.Malformed { .. } => fail ctx_err(ctx, .ControlFailed, ".json byte string is not valid UTF-8"),
+        },
+        _ => fail ctx_err(ctx, .ControlFailed, ".json requires tstr or bstr"),
+    }
+    let jv = try { std.json.Value.parse(json_text)? } catch {
+        std.json.Bad { at, expected, .. } => fail ctx_err(
+            ctx,
+            .JsonParseError,
+            ".json embedded text failed to parse at byte ${at}: expected ${expected}",
+        ),
+    }
+    let cv = CborValue.from_json(jv)?
+    let old_mode = ctx.mode
+    let saved_active: Vec<str> = std.mem.replace(mut ctx.active_same_val, Vec.new())
+    ctx.mode = .Json
+    let res: Result<(), ValidationError> = try {
+        validate_type2(c, controller, cv, mut ctx, depth)?
+        Result.Ok(())
+    } catch {
+        ValidationError { path, rule, kind, message } => {
+            Result.Err(ValidationError { path, rule, kind, message })
+        },
+    }
+    ctx.mode = old_mode
+    ctx.active_same_val = move saved_active
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn eval_cat_det(
+    c: CompiledCddl,
+    target: Type2,
+    controller: Type2,
+    dedent: bool,
+    ctx: ValCtx,
+    depth: u64,
+) -> Option<Literal> {
+    let a = resolve_string_or_bytes(c, target, ctx, depth)?
+    let b = resolve_string_or_bytes(c, controller, ctx, depth)?
+    match a {
+        .Text(sa) => {
+            let sb: str = match b {
+                .Text(s) => s,
+                .Bytes { kind: _, data } => try { std.text.from_utf8_slice(data.view_of())? } catch {
+                    std.Malformed { .. } => return .None,
+                },
+                _ => return .None,
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_str(if dedent { dedent_text(sa) } else { sa })
+            out.push_str(if dedent { dedent_text(sb) } else { sb })
+            let combined: str = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+            .Some(.Text(move combined))
+        },
+        .Bytes { kind, data } => {
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(data.view_of())
+            match b {
+                .Bytes { kind: _, data: db } => out.push_bytes(db.view_of()),
+                .Text(sb) => out.push_str(if dedent { dedent_text(sb) } else { sb }),
+                _ => return .None,
+            }
+            .Some(.Bytes { kind, data: std.bytes.Bytes.into_vec(move out) })
+        },
+        _ => .None,
+    }
+}
+
+priv fn resolve_string_or_bytes(c: CompiledCddl, t2: Type2, ctx: ValCtx, depth: u64) -> Option<Literal> {
+    if depth >= MAX_DEPTH {
+        return .None
+    }
+    match t2 {
+        .Literal(.Text(s)) => .Some(.Text(s.clone())),
+        .Literal(.Bytes { kind, data }) => .Some(.Bytes { kind, data: data.clone() }),
+        .Parenthesized(te) if te.view().choices.len() == 1u64 => {
+            let t1 = te.view().choices[0]
+            match t1.op {
+                .None => resolve_string_or_bytes(c, t1.target, ctx, depth + 1u64),
+                .Some(.Control { op: .Cat, controller }) => eval_cat_det(c, t1.target, controller.view(), false, ctx, depth + 1u64),
+                .Some(.Control { op: .Det, controller }) => eval_cat_det(c, t1.target, controller.view(), true, ctx, depth + 1u64),
+                _ => .None,
+            }
+        },
+        .Typename { name, socket: _, generic_args } => {
+            if generic_args.is_empty() {
+                if lookup_generic_binding(ctx.env.view_of(), name) is .Some(bound) {
+                    if bound.op.is_none() {
+                        return resolve_string_or_bytes(c, bound.target, ctx, depth + 1u64)
+                    }
+                }
+            }
+            if c.rules.get_view_str(name) is .Some(r) {
+                let owned = r.to_owned()
+                if owned is .Type { params, choices } {
+                    if params.is_empty() && choices.len() == 1u64 && choices[0].op.is_none() {
+                        return resolve_string_or_bytes(c, choices[0].target, ctx, depth + 1u64)
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn dedent_text(s: str) -> str {
+    let lines: Vec<str> = s.lines()
+    let min_indent: u64 = 0xffff_ffff_ffff_ffffu64
+    for i in 0u64..lines.len() {
+        let lb: [u8] = lines[i]
+        let ws: u64 = 0u64
+        while ws < lb.len && (lb[ws] == ' ' || lb[ws] == '\t') {
+            ws += 1u64
+        }
+        if ws < lb.len && ws < min_indent {
+            min_indent = ws
+        }
+    }
+    if min_indent == 0u64 || min_indent == 0xffff_ffff_ffff_ffffu64 {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..lines.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        let lb: [u8] = lines[i]
+        if lb.len > min_indent {
+            out.push_bytes(lb[min_indent..lb.len])
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+// =============================================================================
+// Unwrap (`~typename`) & Group-to-Choice Enumeration (`&(...)` / `&group`)
+// =============================================================================
+
+priv fn resolve_unwrap_group(
+    c: CompiledCddl,
+    name: str,
+    _socket: SocketPlug,
+    generic_args: [Type1],
+    ctx: ValCtx,
+    depth: u64,
+) -> Option<Group> {
+    if depth >= MAX_DEPTH {
+        return .None
+    }
+    if generic_args.len == 0u64 {
+        if lookup_generic_binding(ctx.env.view_of(), name) is .Some(bound) {
+            if bound.op.is_none() {
+                return extract_group_from_type2(c, bound.target, ctx, depth + 1u64)
+            }
+        }
+    }
+    let r_opt: Option<CompiledRule> = match c.rules.get_view_str(name) {
+        .Some(r) => .Some(r.to_owned()),
+        .None => .None,
+    }
+    let .Some(.Type { params, choices }) = r_opt else { return .None }
+    if params.len() != generic_args.len || choices.len() != 1u64 {
+        return .None
+    }
+    let new_env: Vec<GenericBinding> = Vec.with_capacity(params.len())
+    for i in 0u64..params.len() {
+        let sub_arg = subst_type1(generic_args[i], ctx.env.view_of(), 0u64)
+        new_env.push(GenericBinding { name: params[i].clone(), arg: move sub_arg })
+    }
+    let sub_t1 = subst_type1(choices[0], new_env.view_of(), 0u64)
+    if sub_t1.op.is_some() {
+        return .None
+    }
+    let child_ctx = ValCtx {
+        mode: ctx.mode,
+        steps_left: ctx.steps_left,
+        path_segs: Vec.new(),
+        rule_stack: Vec.new(),
+        env: move new_env,
+        active_same_val: Vec.new(),
+    }
+    extract_group_from_type2(c, sub_t1.target, child_ctx, depth + 1u64)
+}
+
+priv fn extract_group_from_type2(c: CompiledCddl, t2: Type2, ctx: ValCtx, depth: u64) -> Option<Group> {
+    if depth >= MAX_DEPTH {
+        return .None
+    }
+    match t2 {
+        .Map(g) => .Some(g.clone()),
+        .Array(g) => .Some(g.clone()),
+        .Parenthesized(te) if te.view().choices.len() == 1u64 && te.view().choices[0].op.is_none() => {
+            extract_group_from_type2(c, te.view().choices[0].target, ctx, depth + 1u64)
+        },
+        .Typename { name, socket, generic_args } => {
+            resolve_unwrap_group(c, name, socket, generic_args.view_of(), ctx, depth + 1u64)
+        },
+        .Unwrap { name, socket, generic_args } => {
+            resolve_unwrap_group(c, name, socket, generic_args.view_of(), ctx, depth + 1u64)
+        },
+        _ => .None,
+    }
+}
+
+priv fn validate_enum_group(
+    c: CompiledCddl,
+    g: Group,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    if depth >= MAX_DEPTH {
+        fail ctx_err(ctx, .MaxDepthExceeded, "validation depth exceeded in group enumeration")
+    }
+    for ci in 0u64..g.choices.len() {
+        let gc = g.choices[ci]
+        for ei in 0u64..gc.entries.len() {
+            let entry = gc.entries[ei]
+            let ok: bool = match entry.kind {
+                .Member { key: _, value } => try {
+                    validate_type_expr(c, value, val, mut ctx, depth + 1u64)?
+                    true
+                } catch {
+                    ValidationError { .. } => false,
+                },
+                .InlineGroup(sub_g) => try {
+                    validate_enum_group(c, sub_g, val, mut ctx, depth + 1u64)?
+                    true
+                } catch {
+                    ValidationError { .. } => false,
+                },
+                .ValueType(te) => {
+                    // Could be a group reference OR a value type
+                    match single_typename_or_unwrap(te) {
+                        .GroupOrType { name, socket, args } => {
+                            if is_compiled_group_rule(c, name) {
+                                try {
+                                    validate_enum_ref(c, name, socket, args.view_of(), val, mut ctx, depth + 1u64)?
+                                    true
+                                } catch {
+                                    ValidationError { .. } => false,
+                                }
+                            } else {
+                                try {
+                                    validate_type_expr(c, te, val, mut ctx, depth + 1u64)?
+                                    true
+                                } catch {
+                                    ValidationError { .. } => false,
+                                }
+                            }
+                        },
+                        .UnwrapRef { name, socket, args } => {
+                            match resolve_unwrap_group(c, name, socket, args.view_of(), ctx, depth + 1u64) {
+                                .Some(ug) => try {
+                                    validate_enum_group(c, ug, val, mut ctx, depth + 1u64)?
+                                    true
+                                } catch {
+                                    ValidationError { .. } => false,
+                                },
+                                .None => false,
+                            }
+                        },
+                        .PlainType => try {
+                            validate_type_expr(c, te, val, mut ctx, depth + 1u64)?
+                            true
+                        } catch {
+                            ValidationError { .. } => false,
+                        },
+                    }
+                },
+            }
+            if ok {
+                return
+            }
+        }
+    }
+    fail ctx_err(ctx, .ChoiceFailed, "value ${val.describe()} matched no option in group enumeration")
+}
+
+priv fn validate_enum_ref(
+    c: CompiledCddl,
+    name: str,
+    socket: SocketPlug,
+    generic_args: [Type1],
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    let r_opt: Option<CompiledRule> = match c.rules.get_view_str(name) {
+        .Some(r) => .Some(r.to_owned()),
+        .None => .None,
+    }
+    match r_opt {
+        .Some(.Group { params, choices }) => {
+            if params.len() != generic_args.len {
+                fail ctx_err(ctx, .GenericArityMismatch, "group '${name}' expects ${params.len()} generic arg(s)")
+            }
+            let new_env: Vec<GenericBinding> = Vec.with_capacity(params.len())
+            for i in 0u64..params.len() {
+                let sub_arg = subst_type1(generic_args[i], ctx.env.view_of(), 0u64)
+                new_env.push(GenericBinding { name: params[i].clone(), arg: move sub_arg })
+            }
+            let old_env = std.mem.replace(mut ctx.env, move new_env)
+            let res: Result<(), ValidationError> = try {
+                let g = Group { choices: move choices, span: Span.empty() }
+                validate_enum_group(c, g, val, mut ctx, depth + 1u64)?
+                Result.Ok(())
+            } catch {
+                ValidationError { path, rule, kind, message } => {
+                    Result.Err(ValidationError { path, rule, kind, message })
+                },
+            }
+            ctx.env = move old_env
+            match res {
+                .Ok(_) => return,
+                .Err(e) => fail e,
+            }
+        },
+        .Some(.Type { .. }) => {
+            validate_named_type(c, name, socket, generic_args, val, mut ctx, depth + 1u64)?
+        },
+        .None => {
+            if socket is .Group {
+                fail ctx_err(ctx, .ChoiceFailed, "unplugged group socket '${name}' has no choices")
+            }
+            fail ctx_err(ctx, .UndefinedRule, "undefined group '${name}' in '&${name}'")
+        },
+    }
+}
+
+priv enum EntryRefKind {
+    PlainType,
+    GroupOrType { priv name: str, priv socket: SocketPlug, priv args: Vec<Type1> },
+    UnwrapRef { priv name: str, priv socket: SocketPlug, priv args: Vec<Type1> },
+}
+
+priv fn single_typename_or_unwrap(te: TypeExpr) -> EntryRefKind {
+    if te.choices.len() != 1u64 || te.choices[0].op.is_some() {
+        return .PlainType
+    }
+    match te.choices[0].target {
+        .Typename { name, socket, generic_args } => .GroupOrType {
+            name: name.clone(),
+            socket,
+            args: generic_args.clone(),
+        },
+        .Unwrap { name, socket, generic_args } => .UnwrapRef {
+            name: name.clone(),
+            socket,
+            args: generic_args.clone(),
+        },
+        _ => .PlainType,
+    }
+}
+
+priv fn is_compiled_group_rule(c: CompiledCddl, name: str) -> bool {
+    match c.rules.get_view_str(name) {
+        .Some(r) => r is .Group { .. },
+        .None => false,
+    }
+}
+
+// =============================================================================
+// Map Validation (`{ group }`) with Cuts (`^`), Wildcards, Sockets & Unwrap
+// =============================================================================
+
+priv struct UnclaimedDiag {
+    priv idx: u64,
+    priv err: ValidationError,
+}
+
+priv fn validate_map(
+    c: CompiledCddl,
+    g: Group,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    if depth >= MAX_DEPTH {
+        fail ctx_err(ctx, .MaxDepthExceeded, "map validation depth exceeded ${MAX_DEPTH}")
+    }
+    let .Map(entries) = val else {
+        fail ctx_err(ctx, .TypeMismatch, "expected map/object, got ${val.describe()}")
+    }
+    let last_err: Option<ValidationError> = .None
+    for ci in 0u64..g.choices.len() {
+        let claimed: Vec<bool> = Vec.filled(entries.len(), false)
+        let diags: Vec<UnclaimedDiag> = Vec.new()
+        let ok: bool = try {
+            match_map_group_choice(c, g.choices[ci], entries.view_of(), mut claimed, mut diags, mut ctx, depth)?
+            // Ensure every entry in the map was claimed by some member.
+            for idx in 0u64..claimed.len() {
+                if !claimed[idx] {
+                    // Prefer a previously recorded value-type diagnostic for this exact unclaimed pair!
+                    for di in 0u64..diags.len() {
+                        if diags[di].idx == idx {
+                            fail diags[di].err.clone()
+                        }
+                    }
+                    ctx_push_key_seg(mut ctx, entries[idx].key)
+                    let err = ctx_err(ctx, .UnexpectedKey, "unexpected map key ${entries[idx].key.describe()}")
+                    ctx_pop_seg(mut ctx)
+                    fail err
+                }
+            }
+            true
+        } catch {
+            ValidationError { path, rule, kind, message } => {
+                if kind is .BacktrackLimitExceeded {
+                    fail ValidationError { path, rule, kind, message }
+                }
+                last_err = .Some(ValidationError { path, rule, kind, message })
+                false
+            },
+        }
+        if ok {
+            return
+        }
+    }
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail ctx_err(ctx, .GroupChoiceFailed, "map matched none of the group choices"),
+    }
+}
+
+priv fn match_map_group_choice(
+    c: CompiledCddl,
+    gc: GroupChoice,
+    entries: [CborMapEntry],
+    mut claimed: Vec<bool>,
+    mut diags: Vec<UnclaimedDiag>,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    for ei in 0u64..gc.entries.len() {
+        match_map_group_entry(c, gc.entries[ei], entries, mut claimed, mut diags, mut ctx, depth)?
+    }
+}
+
+priv fn match_map_group_entry(
+    c: CompiledCddl,
+    entry: GroupEntry,
+    entries: [CborMapEntry],
+    mut claimed: Vec<bool>,
+    mut diags: Vec<UnclaimedDiag>,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    if depth >= MAX_DEPTH {
+        fail ctx_err(ctx, .MaxDepthExceeded, "map group nesting depth exceeded ${MAX_DEPTH}")
+    }
+    let min_occ: u64 = match entry.occur {
+        .None => 1u64,
+        .Some(o) => o.min_count(),
+    }
+    let max_occ: Option<u64> = match entry.occur {
+        .None => .Some(1u64),
+        .Some(o) => o.max_count(),
+    }
+
+    match entry.kind {
+        .Member { key, value } => {
+            match_map_member(c, key, value, min_occ, max_occ, entries, mut claimed, mut diags, mut ctx, depth)?
+        },
+        .InlineGroup(sub_g) => {
+            match_map_subgroup(c, sub_g, min_occ, max_occ, entries, mut claimed, mut diags, mut ctx, depth + 1u64)?
+        },
+        .ValueType(te) => {
+            match single_typename_or_unwrap(te) {
+                .GroupOrType { name, socket, args } => {
+                    // Check compiled group rule first
+                    let r_opt: Option<CompiledRule> = match c.rules.get_view_str(name) {
+                        .Some(r) => .Some(r.to_owned()),
+                        .None => .None,
+                    }
+                    match r_opt {
+                        .Some(.Group { params, choices }) => {
+                            if params.len() != args.len() {
+                                fail ctx_err(ctx, .GenericArityMismatch, "group '${name}' expects ${params.len()} generic arg(s)")
+                            }
+                            let new_env: Vec<GenericBinding> = Vec.with_capacity(params.len())
+                            for i in 0u64..params.len() {
+                                let sub_arg = subst_type1(args[i], ctx.env.view_of(), 0u64)
+                                new_env.push(GenericBinding { name: params[i].clone(), arg: move sub_arg })
+                            }
+                            let old_env = std.mem.replace(mut ctx.env, move new_env)
+                            ctx.rule_stack.push(name.clone())
+                            let sub_g = Group { choices: move choices, span: entry.span }
+                            let res: Result<(), ValidationError> = try {
+                                match_map_subgroup(c, sub_g, min_occ, max_occ, entries, mut claimed, mut diags, mut ctx, depth + 1u64)?
+                                Result.Ok(())
+                            } catch {
+                                ValidationError { path, rule, kind, message } => {
+                                    Result.Err(ValidationError { path, rule, kind, message })
+                                },
+                            }
+                            ctx_pop_rule(mut ctx)
+                            ctx.env = move old_env
+                            match res {
+                                .Ok(_) => return,
+                                .Err(e) => fail e,
+                            }
+                        },
+                        .None if socket is .Group => {
+                            // Unplugged group socket `$$s` (RFC 8610 §3.9 & tests/group_sockets.rs):
+                            // matches 0 entries; succeeds iff min_occ == 0!
+                            if min_occ == 0u64 {
+                                return
+                            }
+                            fail ctx_err(ctx, .OccurrenceMismatch, "unplugged group socket '${name}' cannot satisfy minimum occurrence ${min_occ}")
+                        },
+                        .Some(.Type { .. }) => {
+                            // If a generic param bound to a group or type was referenced directly
+                            fail ctx_err(ctx, .TypeMismatch, "type rule '${name}' cannot be used as a keyless map member (use '~${name}' to unwrap)")
+                        },
+                        .None => {
+                            fail ctx_err(ctx, .UndefinedRule, "undefined group rule '${name}' in map")
+                        },
+                    }
+                },
+                .UnwrapRef { name, socket, args } => {
+                    match resolve_unwrap_group(c, name, socket, args.view_of(), ctx, depth + 1u64) {
+                        .Some(ug) => {
+                            match_map_subgroup(c, ug, min_occ, max_occ, entries, mut claimed, mut diags, mut ctx, depth + 1u64)?
+                        },
+                        .None => fail ctx_err(ctx, .UnwrapFailed, "cannot unwrap '${name}' into map members"),
+                    }
+                },
+                .PlainType => {
+                    fail ctx_err(ctx, .TypeMismatch, "keyless type expression is not valid directly inside a map")
+                },
+            }
+        },
+    }
+}
+
+priv fn match_map_subgroup(
+    c: CompiledCddl,
+    sub_g: Group,
+    min_occ: u64,
+    max_occ: Option<u64>,
+    entries: [CborMapEntry],
+    mut claimed: Vec<bool>,
+    mut diags: Vec<UnclaimedDiag>,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    let count: u64 = 0u64
+    let last_err: Option<ValidationError> = .None
+    while true {
+        if max_occ is .Some(hi) {
+            if count >= hi {
+                break
+            }
+        }
+        ctx_tick_step(mut ctx)?
+        let before_claimed_count: u64 = count_true(claimed.view_of())
+        let matched_one: bool = false
+        let iter_err: Option<ValidationError> = .None
+        for ci in 0u64..sub_g.choices.len() {
+            let snap_claimed: Vec<bool> = claimed.clone()
+            let diag_len: u64 = diags.len()
+            let ok: bool = try {
+                match_map_group_choice(c, sub_g.choices[ci], entries, mut claimed, mut diags, mut ctx, depth)?
+                true
+            } catch {
+                ValidationError { path, rule, kind, message } => {
+                    if kind is .BacktrackLimitExceeded {
+                        fail ValidationError { path, rule, kind, message }
+                    }
+                    claimed = move snap_claimed
+                    // Keep any non-cut diagnostics recorded for potential later reporting on unclaimed keys
+                    if diags.len() > diag_len + 16u64 {
+                        diags.truncate(diag_len + 16u64)
+                    }
+                    iter_err = .Some(ValidationError { path, rule, kind, message })
+                    false
+                },
+            }
+            if ok {
+                matched_one = true
+                break
+            }
+        }
+        if !matched_one {
+            last_err = move iter_err
+            break
+        }
+        count += 1u64
+        let after_claimed_count: u64 = count_true(claimed.view_of())
+        // Prevent infinite loop on nullable subgroup inside `*` / `+` once min_occ is met
+        if after_claimed_count == before_claimed_count && count >= min_occ {
+            break
+        }
+    }
+    if count < min_occ {
+        match last_err {
+            .Some(e) => fail e,
+            .None => fail ctx_err(ctx, .OccurrenceMismatch, "map subgroup matched ${count} time(s), expected at least ${min_occ}"),
+        }
+    }
+}
+
+priv fn count_true(flags: [bool]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..flags.len {
+        if flags[i] {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn match_map_member(
+    c: CompiledCddl,
+    key: MemberKey,
+    value_expr: TypeExpr,
+    min_occ: u64,
+    max_occ: Option<u64>,
+    entries: [CborMapEntry],
+    mut claimed: Vec<bool>,
+    mut diags: Vec<UnclaimedDiag>,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    if max_occ is .Some(0u64) {
+        if min_occ > 0u64 {
+            fail ctx_err(ctx, .OccurrenceMismatch, "impossible occurrence bounds ${min_occ}*0")
+        }
+        return
+    }
+    let is_cut: bool = key.is_cut()
+    let matched: u64 = 0u64
+    let first_val_err: Option<ValidationError> = .None
+
+    for i in 0u64..entries.len {
+        if claimed[i] {
+            continue
+        }
+        if max_occ is .Some(hi) {
+            if matched >= hi {
+                break
+            }
+        }
+        let key_ok: bool = match_member_key(c, key, entries[i].key, mut ctx, depth + 1u64)
+        if !key_ok {
+            continue
+        }
+        // Key matched! Validate the associated value at path `$.<key>`.
+        ctx_push_key_seg(mut ctx, entries[i].key)
+        let saved_active: Vec<str> = std.mem.replace(mut ctx.active_same_val, Vec.new())
+        let val_res: Result<(), ValidationError> = try {
+            validate_type_expr(c, value_expr, entries[i].value, mut ctx, depth + 1u64)?
+            Result.Ok(())
+        } catch {
+            ValidationError { path, rule, kind, message } => {
+                Result.Err(ValidationError { path, rule, kind, message })
+            },
+        }
+        ctx.active_same_val = move saved_active
+        ctx_pop_seg(mut ctx)
+
+        match val_res {
+            .Ok(_) => {
+                claimed[i] = true
+                matched += 1u64
+            },
+            .Err(err) => {
+                if err.kind is .BacktrackLimitExceeded {
+                    fail err
+                }
+                if is_cut {
+                    // RFC 8610 §3.5.4: cut member key matched, value failed -> HARD FAILURE!
+                    // Do NOT fall through to later wildcard members!
+                    fail err
+                }
+                // Non-cut member: leave pair unclaimed for later members, remember diagnostic.
+                diags.push(UnclaimedDiag { idx: i, err: err.clone() })
+                if first_val_err.is_none() {
+                    first_val_err = .Some(move err)
+                }
+            },
+        }
+    }
+
+    if matched < min_occ {
+        if first_val_err is .Some(e) {
+            fail e
+        }
+        let key_desc: str = describe_member_key(key)
+        fail ctx_err(
+            ctx,
+            .MissingKey,
+            "missing required map member ${key_desc} (matched ${matched}, required at least ${min_occ})",
+        )
+    }
+}
+
+priv fn match_member_key(
+    c: CompiledCddl,
+    mk: MemberKey,
+    key_val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) -> bool {
+    match mk {
+        .Bareword(name) => match key_val {
+            .Text(s) => s == name,
+            _ => false,
+        },
+        .Value(lit) => try {
+            validate_literal(lit, key_val, ctx)?
+            true
+        } catch {
+            ValidationError { .. } => false,
+        },
+        .Type1 { key_type, is_cut: _ } => {
+            let saved_active: Vec<str> = std.mem.replace(mut ctx.active_same_val, Vec.new())
+            let ok: bool = try {
+                validate_type1(c, key_type.view(), key_val, mut ctx, depth)?
+                true
+            } catch {
+                ValidationError { .. } => false,
+            }
+            ctx.active_same_val = move saved_active
+            ok
+        },
+    }
+}
+
+priv fn describe_member_key(mk: MemberKey) -> str {
+    match mk {
+        .Bareword(n) => "'${n}'",
+        .Value(lit) => format_literal(lit),
+        .Type1 { .. } => "<typed-key>",
+    }
+}
+
+// =============================================================================
+// Array Validation (`[ group ]`) with Bounded Backtracking
+// =============================================================================
+
+priv fn validate_array(
+    c: CompiledCddl,
+    g: Group,
+    val: CborValue,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    if depth >= MAX_DEPTH {
+        fail ctx_err(ctx, .MaxDepthExceeded, "array validation depth exceeded ${MAX_DEPTH}")
+    }
+    let .Array(items) = val else {
+        fail ctx_err(ctx, .TypeMismatch, "expected array, got ${val.describe()}")
+    }
+    let last_err: Option<ValidationError> = .None
+    for ci in 0u64..g.choices.len() {
+        let work: Vec<GroupEntry> = g.choices[ci].entries.clone()
+        let ok: bool = try {
+            match_array_seq(c, work.view_of(), 0u64, items.view_of(), 0u64, mut ctx, depth)?
+            true
+        } catch {
+            ValidationError { path, rule, kind, message } => {
+                if kind is .BacktrackLimitExceeded {
+                    fail ValidationError { path, rule, kind, message }
+                }
+                last_err = .Some(ValidationError { path, rule, kind, message })
+                false
+            },
+        }
+        if ok {
+            return
+        }
+    }
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail ctx_err(ctx, .ArrayMismatch, "array of ${items.len()} item(s) matched none of the group choices"),
+    }
+}
+
+/// Match `work[wi..]` against `items[ii..]` consuming ALL remaining items, with bounded backtracking.
+priv fn match_array_seq(
+    c: CompiledCddl,
+    work: [GroupEntry],
+    wi: u64,
+    items: [CborValue],
+    ii: u64,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    if depth >= MAX_DEPTH {
+        fail ctx_err(ctx, .MaxDepthExceeded, "array group backtracking depth exceeded ${MAX_DEPTH}")
+    }
+    ctx_tick_step(mut ctx)?
+
+    // Base case: all group entries matched; succeed iff all array elements were consumed!
+    if wi >= work.len {
+        if ii == items.len {
+            return
+        }
+        ctx.path_segs.push("[${ii}]")
+        let err = ctx_err(ctx, .ArrayMismatch, "unexpected extra array element at index ${ii} (array length ${items.len})")
+        ctx_pop_seg(mut ctx)
+        fail err
+    }
+
+    let entry = work[wi]
+    let min_occ: u64 = match entry.occur {
+        .None => 1u64,
+        .Some(o) => o.min_count(),
+    }
+    let max_occ: Option<u64> = match entry.occur {
+        .None => .Some(1u64),
+        .Some(o) => o.max_count(),
+    }
+
+    // Check if this entry is a subgroup (InlineGroup, compiled Group rule, Unwrap, or Group socket)
+    let sub_group_opt = resolve_array_subgroup(c, entry, ctx, depth)?
+    if sub_group_opt is .Some(sub_g) {
+        match_array_subgroup_rep(c, sub_g, min_occ, max_occ, work, wi + 1u64, items, ii, mut ctx, depth + 1u64)?
+        return
+    }
+
+    // Otherwise, this entry matches a single value type repeated `min_occ..=max_occ` times.
+    let val_type: TypeExpr = match entry.kind {
+        .Member { key: _, value } => value,
+        .ValueType(te) => te,
+        .InlineGroup(_) => fail ctx_err(ctx, .ArrayMismatch, "internal array group dispatch error"),
+    }
+
+    // Determine how many consecutive items starting at `ii` match `val_type` (up to `max_occ`).
+    let upper_limit: u64 = match max_occ {
+        .None => items.len - ii,
+        .Some(hi) => std.num.min<u64>(hi, items.len - ii),
+    }
+    let max_matched: u64 = 0u64
+    let first_elem_err: Option<ValidationError> = .None
+    while max_matched < upper_limit {
+        let elem_idx: u64 = ii + max_matched
+        ctx.path_segs.push("[${elem_idx}]")
+        let saved_active: Vec<str> = std.mem.replace(mut ctx.active_same_val, Vec.new())
+        let elem_res: Result<(), ValidationError> = try {
+            validate_type_expr(c, val_type, items[elem_idx], mut ctx, depth + 1u64)?
+            Result.Ok(())
+        } catch {
+            ValidationError { path, rule, kind, message } => {
+                Result.Err(ValidationError { path, rule, kind, message })
+            },
+        }
+        ctx.active_same_val = move saved_active
+        ctx_pop_seg(mut ctx)
+        match elem_res {
+            .Ok(_) => max_matched += 1u64,
+            .Err(err) => {
+                if err.kind is .BacktrackLimitExceeded {
+                    fail err
+                }
+                first_elem_err = .Some(move err)
+                break
+            },
+        }
+    }
+
+    if max_matched < min_occ {
+        if first_elem_err is .Some(e) {
+            fail e
+        }
+        fail ctx_err(
+            ctx,
+            .ArrayMismatch,
+            "expected at least ${min_occ} array element(s) at index ${ii}, found ${max_matched}",
+        )
+    }
+
+    // Greedy-first backtracking from `k = max_matched` down to `min_occ`
+    let k: u64 = max_matched
+    let best_suffix_err: Option<ValidationError> = .None
+    while true {
+        let ok: bool = try {
+            match_array_seq(c, work, wi + 1u64, items, ii + k, mut ctx, depth)?
+            true
+        } catch {
+            ValidationError { path, rule, kind, message } => {
+                if kind is .BacktrackLimitExceeded {
+                    fail ValidationError { path, rule, kind, message }
+                }
+                // Preserve the deepest failure (the first greedy attempt at `k == max_matched`)
+                if best_suffix_err.is_none() {
+                    best_suffix_err = .Some(ValidationError { path, rule, kind, message })
+                }
+                false
+            },
+        }
+        if ok {
+            return
+        }
+        if k == min_occ {
+            break
+        }
+        k -= 1u64
+    }
+    // If this was the trailing array entry and stopped on an element mismatch (`first_elem_err`),
+    // surface that exact leaf element error (e.g. `$.reputons[1].rating`) instead of "extra element".
+    if wi + 1u64 >= work.len {
+        if first_elem_err is .Some(e) {
+            fail e.clone()
+        }
+    }
+    match best_suffix_err {
+        .Some(e) => fail e,
+        .None => match first_elem_err {
+            .Some(e) => fail e,
+            .None => fail ctx_err(ctx, .ArrayMismatch, "array element sequence mismatch at index ${ii}"),
+        },
+    }
+}
+
+/// If `entry` is an inline group, named group rule, `~unwrap`, or group socket, return its
+/// substituted `Group` (empty choices for an unplugged `$$socket`); else return `.None`.
+priv fn resolve_array_subgroup(
+    c: CompiledCddl,
+    entry: GroupEntry,
+    ctx: ValCtx,
+    depth: u64,
+) -> Option<Group> fails { ValidationError } {
+    match entry.kind {
+        .InlineGroup(g) => .Some(g.clone()),
+        .Member { .. } => .None,
+        .ValueType(te) => match single_typename_or_unwrap(te) {
+            .PlainType => .None,
+            .UnwrapRef { name, socket, args } => {
+                match resolve_unwrap_group(c, name, socket, args.view_of(), ctx, depth + 1u64) {
+                    .Some(ug) => .Some(move ug),
+                    .None => fail ctx_err(ctx, .UnwrapFailed, "cannot unwrap '${name}' in array"),
+                }
+            },
+            .GroupOrType { name, socket, args } => {
+                let r_opt: Option<CompiledRule> = match c.rules.get_view_str(name) {
+                    .Some(r) => .Some(r.to_owned()),
+                    .None => .None,
+                }
+                match r_opt {
+                    .Some(.Group { params, choices }) => {
+                        if params.len() != args.len() {
+                            fail ctx_err(ctx, .GenericArityMismatch, "group '${name}' expects ${params.len()} generic arg(s)")
+                        }
+                        let new_env: Vec<GenericBinding> = Vec.with_capacity(params.len())
+                        for i in 0u64..params.len() {
+                            let sub_arg = subst_type1(args[i], ctx.env.view_of(), 0u64)
+                            new_env.push(GenericBinding { name: params[i].clone(), arg: move sub_arg })
+                        }
+                        let g = Group { choices: move choices, span: entry.span }
+                        .Some(subst_group(g, new_env.view_of(), 0u64))
+                    },
+                    .None if socket is .Group => {
+                        // Unplugged group socket `$$s`: 0 choices!
+                        .Some(Group { choices: Vec.new(), span: entry.span })
+                    },
+                    _ => .None,
+                }
+            },
+        },
+    }
+}
+
+/// Match `sub_g` repeated `min_occ..=max_occ` times followed by continuation `tail[tail_i..]`.
+priv fn match_array_subgroup_rep(
+    c: CompiledCddl,
+    sub_g: Group,
+    min_occ: u64,
+    max_occ: Option<u64>,
+    tail: [GroupEntry],
+    tail_i: u64,
+    items: [CborValue],
+    ii: u64,
+    mut ctx: ValCtx,
+    depth: u64,
+) fails { ValidationError } {
+    if depth >= MAX_DEPTH {
+        fail ctx_err(ctx, .MaxDepthExceeded, "array subgroup recursion depth exceeded ${MAX_DEPTH}")
+    }
+    ctx_tick_step(mut ctx)?
+
+    // Special case: `max_occ == Some(0)` -> skip directly to tail if `min_occ == 0`.
+    if max_occ is .Some(0u64) {
+        if min_occ == 0u64 {
+            match_array_seq(c, tail, tail_i, items, ii, mut ctx, depth)?
+            return
+        }
+        fail ctx_err(ctx, .OccurrenceMismatch, "impossible occurrence bounds ${min_occ}*0")
+    }
+
+    let last_err: Option<ValidationError> = .None
+
+    // Try matching one more copy of `sub_g` (greedy first) if `sub_g` has choices
+    if !sub_g.choices.is_empty() {
+        let next_min: u64 = if min_occ > 0u64 { min_occ - 1u64 } else { 0u64 }
+        let next_max: Option<u64> = match max_occ {
+            .None => .None,
+            .Some(hi) => .Some(hi - 1u64),
+        }
+        // Build combined worklist for one choice of `sub_g` + remaining repetition (if any) + `tail`
+        let has_more_reps: bool = match next_max {
+            .None => true,
+            .Some(hi) => hi > 0u64,
+        }
+        for ci in 0u64..sub_g.choices.len() {
+            let gc = sub_g.choices[ci]
+            // Guard against 0-entry empty choice infinite repetition when `min_occ == 0`
+            if gc.entries.is_empty() && min_occ == 0u64 {
+                continue
+            }
+            let combined: Vec<GroupEntry> = Vec.with_capacity(gc.entries.len() + 1u64 + (tail.len - tail_i))
+            for ei in 0u64..gc.entries.len() {
+                combined.push(gc.entries[ei].clone())
+            }
+            if has_more_reps {
+                let next_occ: Occur = .Bounds { lower: .Some(next_min), upper: next_max }
+                combined.push(GroupEntry {
+                    occur: .Some(next_occ),
+                    kind: .InlineGroup(sub_g.clone()),
+                    span: sub_g.span,
+                })
+            }
+            for ti in tail_i..tail.len {
+                combined.push(tail[ti].clone())
+            }
+            let ok: bool = try {
+                match_array_seq(c, combined.view_of(), 0u64, items, ii, mut ctx, depth + 1u64)?
+                true
+            } catch {
+                ValidationError { path, rule, kind, message } => {
+                    if kind is .BacktrackLimitExceeded {
+                        fail ValidationError { path, rule, kind, message }
+                    }
+                    last_err = .Some(ValidationError { path, rule, kind, message })
+                    false
+                },
+            }
+            if ok {
+                return
+            }
+        }
+    }
+
+    // If `min_occ == 0`, try matching 0 more copies and continuing with `tail`
+    if min_occ == 0u64 {
+        match_array_seq(c, tail, tail_i, items, ii, mut ctx, depth)?
+        return
+    }
+
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail ctx_err(ctx, .OccurrenceMismatch, "array subgroup at index ${ii} failed to satisfy minimum occurrence ${min_occ}"),
+    }
+}

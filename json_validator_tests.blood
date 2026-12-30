@@ -1,0 +1,420 @@
+/// Comprehensive JSON validation conformance tests covering RFC 8610, RFC 9165,
+/// and upstream `anweiss/cddl` regression suites.
+namespace cddl
+
+priv fn json_ok(schema: str, json_src: str) -> bool {
+    try {
+        validate_json_from_str(schema, json_src)?
+        true
+    } catch {
+        ValidationError { .. } => false,
+    }
+}
+
+priv fn json_err(schema: str, json_src: str) -> Option<ValidationError> {
+    try {
+        validate_json_from_str(schema, json_src)?
+        .None
+    } catch {
+        ValidationError { path, rule, kind, message } => {
+            .Some(ValidationError { path, rule, kind, message })
+        },
+    }
+}
+
+test "json_rfc8610_reputon_valid_and_invalid_path" {
+    let schema: str = """
+reputation-object = { reputation-context, reputon-list }
+reputation-context = ( application: text )
+reputon-list = ( reputons: reputon-array )
+reputon-array = [ * reputon ]
+reputon = {
+    rater-value,
+    assertion-value,
+    rated-value,
+    rating-value,
+    ? conf-value,
+    ? normal-value,
+    ? sample-value,
+    ? gen-value,
+    ? expire-value,
+    * ext-value
+}
+rater-value = ( rater: text )
+assertion-value = ( assertion: text )
+rated-value = ( rated: text )
+rating-value = ( rating: float16 )
+conf-value = ( confidence: float16 )
+normal-value = ( normal-rating: float16 )
+sample-value = ( sample-size: uint )
+gen-value = ( generated: uint )
+expire-value = ( expires: uint )
+ext-value = ( text => any )
+"""
+    let good_json: str = """
+{
+  "application": "monophony",
+  "reputons": [
+    {
+      "rater": "incisure",
+      "assertion": "monoplastic",
+      "rated": "demiflouncing",
+      "rating": 0.75,
+      "confidence": 0.125,
+      "normal-rating": 0.25,
+      "sample-size": 518,
+      "expires": 690,
+      "cephalate": "office",
+      "cobless": "magistracy"
+    },
+    {
+      "rater": "whirlmagee",
+      "assertion": "dodecasemic",
+      "rated": "pilikai",
+      "rating": 0.5,
+      "confidence": 0.0625,
+      "normal-rating": 0.375,
+      "sample-size": 1887,
+      "generated": 4364,
+      "vervenia": "friller"
+    }
+  ]
+}
+"""
+    assert json_ok(schema, good_json)
+
+    // Invalid rating at $.reputons[1].rating (not float16)
+    let bad_json: str = """
+{
+  "application": "monophony",
+  "reputons": [
+    { "rater": "a", "assertion": "b", "rated": "c", "rating": 0.5 },
+    { "rater": "a", "assertion": "b", "rated": "c", "rating": "bad" }
+  ]
+}
+"""
+    let err_opt = json_err(schema, bad_json)
+    let .Some(err) = err_opt else { assert false; return }
+    assert err.path == "$.reputons[1].rating"
+    assert err.kind is .TypeMismatch
+}
+
+test "json_rfc8610_personal_data_sockets_and_group_extensions" {
+    let schema: str = r#"PersonalData = {
+    ? displayName: tstr,
+    NameComponents,
+    ? age: uint,
+    * $$personaldata-extensions
+}
+NameComponents = ( ? firstName: tstr, ? familyName: tstr )
+$$personaldata-extensions //= ( favorite-salsa: tstr )
+$$personaldata-extensions //= ( shoesize: uint )"#
+    assert json_ok(schema, "{}")
+    assert json_ok(schema, "{\"displayName\": \"Leo\", \"firstName\": \"Leonardo\", \"age\": 30, \"shoesize\": 42}")
+    assert json_ok(schema, "{\"favorite-salsa\": \"verde\", \"shoesize\": 41}")
+    assert !json_ok(schema, "{\"shoesize\": \"wrong\"}")
+    assert !json_ok(schema, "{\"unknown-field\": 1}")
+}
+
+test "json_rfc8610_person_header_and_kitchen_sink" {
+    let person: str = r#"person = {
+    name: tstr,
+    age: 0..150,
+    ? email: tstr .regexp "^[^@]+@[^@]+\\.[^@]+$",
+    roles: [ + ("admin" / "editor" / "viewer") ]
+}"#
+    assert json_ok(person, "{\"name\": \"Ada\", \"age\": 36, \"email\": \"ada@example.org\", \"roles\": [\"admin\", \"editor\"]}")
+    assert !json_ok(person, "{\"name\": \"Ada\", \"age\": 200, \"roles\": [\"admin\"]}")
+    assert !json_ok(person, "{\"name\": \"Ada\", \"age\": 36, \"email\": \"not-an-email\", \"roles\": [\"admin\"]}")
+    assert !json_ok(person, "{\"name\": \"Ada\", \"age\": 36, \"roles\": []}")
+
+    let header: str = """
+header = {
+    version: 1..3,
+    ( ( token: tstr .size (8..64) ) // ( username: tstr, password: tstr ) )
+}
+"""
+    assert json_ok(header, "{\"version\": 2, \"token\": \"secret-token-123\"}")
+    assert json_ok(header, "{\"version\": 1, \"username\": \"root\", \"password\": \"pw\"}")
+    assert !json_ok(header, "{\"version\": 2, \"token\": \"short\"}")
+    assert !json_ok(header, "{\"version\": 2, \"token\": \"secret-token-123\", \"username\": \"root\"}")
+}
+
+test "json_array_records_and_backtracking" {
+    let schema: str = "thing = [a: tstr, b: int]"
+    assert json_ok(schema, "[\"testString\", 1]")
+    assert !json_ok(schema, "[\"testString\", 1, 2]")
+    assert !json_ok(schema, "[\"testString\"]")
+
+    // Backtracking: `* int` must yield `5` to the trailing literal `5`!
+    assert json_ok("a = [ * int, 5 ]", "[1, 2, 5]")
+    assert json_ok("a = [ * int, 5 ]", "[5]")
+    assert !json_ok("a = [ * int, 5 ]", "[1, 2, 3]")
+    assert json_ok("a = [ + int, 10, tstr ]", "[1, 2, 10, \"ok\"]")
+    assert !json_ok("a = [ + int, 10, tstr ]", "[10, \"ok\"]")
+
+    // Repeated inline groups & group choices inside arrays
+    assert json_ok("a = [ + (tstr, int) ]", "[\"x\", 1, \"y\", 2]")
+    assert !json_ok("a = [ + (tstr, int) ]", "[\"x\", 1, \"y\"]")
+    assert json_ok("a = [ (int, tstr) // (bool, int) ]", "[true, 7]")
+    assert json_ok("a = [ (int, tstr) // (bool, int) ]", "[7, \"hi\"]")
+    assert !json_ok("a = [ (int, tstr) // (bool, int) ]", "[true, \"hi\"]")
+
+    // Occurrence bounds `2*4`
+    assert !json_ok("a = [ 2*4 uint ]", "[1]")
+    assert json_ok("a = [ 2*4 uint ]", "[1, 2]")
+    assert json_ok("a = [ 2*4 uint ]", "[1, 2, 3, 4]")
+    assert !json_ok("a = [ 2*4 uint ]", "[1, 2, 3, 4, 5]")
+}
+
+test "json_cuts_vs_non_cut_fallthrough" {
+    // Non-cut optional members leave failed pairs for later wildcard members
+    assert json_ok("root = { ? \"ext\" => uint, * tstr => tstr }", "{\"ext\": \"value\"}")
+    assert !json_ok("root = { ? \"ext\" => uint, * tstr => tstr }", "{\"ext\": false}")
+    assert json_ok("root = { * \"ext\" => uint, * tstr => tstr }", "{\"ext\": \"value\"}")
+    assert json_ok("root = { 0*2 \"ext\" => uint, * tstr => tstr }", "{\"ext\": \"value\"}")
+    assert !json_ok("root = { 0*0 \"a\" => uint, * tstr => tstr }", "{\"a\": 1}")
+
+    // Cut members (`^ =>` and colon `:`) MUST NOT fall through to `* tstr => any`!
+    assert !json_ok("root = { ? \"ext\" ^ => uint, * tstr => any }", "{\"ext\": \"value\"}")
+    assert !json_ok("root = { ? tstr ^ => uint, * tstr => any }", "{\"ext\": \"value\"}")
+    assert !json_ok("root = { ? ext: uint, * tstr => any }", "{\"ext\": \"value\"}")
+    assert !json_ok("root = { ? \"ext\": uint, * tstr => any }", "{\"ext\": \"value\"}")
+    assert !json_ok("root = { k: uint, * any => any }", "{\"k\": \"s\", \"z\": 9}")
+
+    // Verify cut error names the exact failing key path `$.k`
+    let err_opt = json_err("root = { k: uint, * any => any }", "{\"k\": \"s\", \"z\": 9}")
+    let .Some(err) = err_opt else { assert false; return }
+    assert err.path == "$.k"
+    assert err.kind is .TypeMismatch
+
+    // Unclaimed non-cut diagnostic preserves exact path `$.nested.port`
+    let err2_opt = json_err("root = { nested: { ? \"port\" => uint } }", "{\"nested\": {\"port\": \"80\"}}")
+    let .Some(err2) = err2_opt else { assert false; return }
+    assert err2.path == "$.nested.port"
+}
+
+test "json_maps_wildcards_and_extension_points" {
+    assert json_ok("m = { ? tstr => uint }", "{}")
+    assert json_ok("m = { ? tstr => uint }", "{\"a\": 1}")
+    assert json_ok("m = { tstr => uint }", "{\"a\": 1}")
+    assert !json_ok("m = { ? tstr => uint }", "{\"a\": \"b\"}")
+    assert !json_ok("m = { tstr => uint }", "{}")
+    assert !json_ok("m = { ? k: uint }", "{\"a\": 1}")
+    assert !json_ok("m = { ? k: uint }", "{\"k\": 1, \"a\": 2}")
+
+    assert json_ok("m = { k: uint, * any => any }", "{\"k\": 1}")
+    assert json_ok("m = { k: uint, * any => any }", "{\"k\": 1, \"z\": 9}")
+    // Greedy leading `* any => any` consumes `k` leaving required `k: uint` unsatisfied (RFC 8610 App. A)
+    assert !json_ok("m = { * any => any, k: uint }", "{\"k\": 1, \"z\": 9}")
+    assert json_ok("m = { * any => any }", "{}")
+    assert !json_ok("m = { + any => any }", "{}")
+    assert json_ok("m = { + any => any }", "{\"z\": 9}")
+    assert !json_ok("m = { k: uint, * any => uint }", "{\"k\": 1, \"z\": \"s\"}")
+}
+
+test "json_incremental_type_choices_and_unplugged_sockets" {
+    let base_first: str = "extended = bool\nextended /= text\nextended /= uint"
+    assert json_ok(base_first, "true")
+    assert json_ok(base_first, "\"x\"")
+    assert json_ok(base_first, "0")
+    assert !json_ok(base_first, "null")
+
+    let alt_only: str = "root = extended\nextended /= text\nextended /= uint"
+    assert json_ok(alt_only, "\"x\"")
+    assert json_ok(alt_only, "42")
+    assert !json_ok(alt_only, "true")
+
+    // Unplugged group sockets
+    assert json_ok(r"m = { * $$s }", "{}")
+    assert !json_ok(r"m = { * $$s }", "{\"k\": 1}")
+    assert json_ok(r"m = { ? $$s }", "{}")
+    assert json_ok(r"m = { 0*2 $$s }", "{}")
+    assert json_ok(r"m = { *2 $$s }", "{}")
+    assert json_ok(r"m = { k: int, * $$s }", "{\"k\": 1}")
+    assert !json_ok(r"m = { $$s }", "{}")
+    assert !json_ok(r"m = { + $$s }", "{}")
+    assert !json_ok(r"m = { 1*2 $$s }", "{}")
+    assert json_ok(r"m = { ? ($$s) }", "{}")
+    assert !json_ok(r"m = { ? ($$s) }", "{\"k\": 1}")
+}
+
+test "json_generics_unwrap_and_enums" {
+    let gen: str = """
+root = {
+    nums: box<uint>,
+    names: map<tstr, [ + tstr ]>,
+    nested: outer<bool>
+}
+box<T> = { value: T }
+map<K, V> = { * K => V }
+outer<X> = box<pair<X, uint>>
+pair<A, B> = [ A, B ]
+"""
+    assert json_ok(gen, "{\"nums\": {\"value\": 5}, \"names\": {\"a\": [\"x\", \"y\"]}, \"nested\": {\"value\": [true, 9]}}")
+    assert !json_ok(gen, "{\"nums\": {\"value\": -1}, \"names\": {}, \"nested\": {\"value\": [true, 9]}}")
+
+    // Generic group rule
+    let gen_grp: str = "root = { g<uint> }\ng<T> = ( ? \"port\" => T )"
+    assert json_ok(gen_grp, "{\"port\": 8080}")
+    assert json_ok(gen_grp, "{}")
+    assert !json_ok(gen_grp, "{\"port\": \"8080\"}")
+
+    // Unwrap `~m`, chained aliases, generic unwrap, and `.eq` / `.ne` with unwrap
+    assert json_ok("r = { ~m }\nm = { a: tstr, b: int }", "{\"a\": \"x\", \"b\": 1}")
+    assert json_ok("r = { b: int, ~m<tstr> }\nm<T> = { a: T }", "{\"a\": \"x\", \"b\": 1}")
+    assert !json_ok("r = { b: int, ~m<tstr> }\nm<T> = { a: T }", "{\"a\": 1, \"b\": 1}")
+    assert json_ok("r = { a: 1, b: 2 } .eq { ~members }\nmembers = { a: 1, b: 2 }", "{\"a\": 1, \"b\": 2}")
+    assert !json_ok("r = { a: 1, b: 2 } .eq { ~members }\nmembers = { a: 1, b: 2 }", "{\"a\": 1, \"b\": 3}")
+    assert !json_ok("r = { a: int } .ne { ~excluded }\nexcluded = { a: 1 }", "{\"a\": 1}")
+    assert json_ok("r = { a: int } .ne { ~excluded }\nexcluded = { a: 1 }", "{\"a\": 2}")
+
+    // Group-to-choice enumerations `&(...)` and `&group`
+    assert json_ok("color = &( red: \"r\", green: \"g\", blue: \"b\" )", "\"g\"")
+    assert !json_ok("color = &( red: \"r\", green: \"g\", blue: \"b\" )", "\"y\"")
+    assert json_ok("r = &opts\nopts = ( a: 1, b: 2 )\nopts //= ( c: 3 )", "3")
+    assert !json_ok("r = &opts\nopts = ( a: 1, b: 2 )", "4")
+}
+
+test "json_prelude_formats_and_control_operators" {
+    // tdate (RFC 3339)
+    assert json_ok("r = tdate", "\"2024-02-29T12:34:56Z\"")
+    assert json_ok("r = tdate", "\"2024-02-29t12:34:56.123+02:30\"")
+    assert json_ok("r = tdate", "\"2024-02-29T12:34:56-23:59\"")
+    assert !json_ok("r = tdate", "\"2023-02-29T12:34:56Z\"")
+    assert !json_ok("r = tdate", "\"2024-02-29T12:34:56+24:00\"")
+    assert !json_ok("r = tdate", "\"2024-02-29T12:34:56+23:60\"")
+    assert !json_ok("r = tdate", "\"2024-02-29T12:34:56\"")
+
+    // uri & b64url & b64legacy & regexp prelude
+    assert json_ok("r = uri", "\"https://example.com/a/b?c=1#f\"")
+    assert !json_ok("r = uri", "\"not a uri\"")
+    assert json_ok("r = b64url", "\"\"")
+    assert json_ok("r = b64url", "\"Zg\"")
+    assert json_ok("r = b64url", "\"-_8\"")
+    assert !json_ok("r = b64url", "\"Zg==\"")
+    assert !json_ok("r = b64url", "\"+/8\"")
+    assert !json_ok("r = b64url", "\"Zh\"")
+    assert json_ok("r = b64legacy", "\"Zm9v\"")
+    assert json_ok("r = regexp", "\"^[a-z]+$\"")
+    assert !json_ok("r = regexp", "\"[unclosed\"")
+
+    // Control operators: .size, .bits, .lt, .le, .gt, .ge, .eq, .ne, .within, .and, .default
+    assert json_ok("r = tstr .size 3", "\"abc\"")
+    assert !json_ok("r = tstr .size 3", "\"abcd\"")
+    assert json_ok("r = tstr .size (2..4)", "\"abc\"")
+    assert !json_ok("r = tstr .size (2..4)", "\"a\"")
+    assert json_ok("r = uint .size 1", "255")
+    assert !json_ok("r = uint .size 1", "256")
+    assert json_ok("r = uint .bits (0 / 2 / 4)", "21") // bits 0,2,4 -> 1+4+16 = 21
+    assert !json_ok("r = uint .bits (0 / 2 / 4)", "23") // bit 1 also set!
+    assert json_ok("r = int .lt 10", "9")
+    assert !json_ok("r = int .lt 10", "10")
+    assert json_ok("r = int .le 10", "10")
+    assert json_ok("r = int .gt -5", "-4")
+    assert !json_ok("r = int .gt -5", "-5")
+    assert json_ok("r = int .ge -5", "-5")
+    assert json_ok("r = int .eq 42", "42")
+    assert !json_ok("r = int .eq 42", "41")
+    assert json_ok("r = int .ne 0", "1")
+    assert !json_ok("r = int .ne 0", "0")
+    assert json_ok("r = int .within uint", "7")
+    assert !json_ok("r = int .within uint", "-7")
+    assert json_ok("r = int .and (0..10)", "5")
+    assert !json_ok("r = int .and (0..10)", "15")
+    assert json_ok("r = uint .default 10", "3")
+
+    // .regexp / .pcre / .iregexp (including shorthand escapes from upstream tests/regex_shorthand.rs)
+    assert json_ok("a = tstr .regexp \"^\\\\w+$\"", "\"abc\"")
+    assert !json_ok("a = tstr .regexp \"^\\\\w+$\"", "\"!\"")
+    assert json_ok("a = tstr .regexp \"^\\\\d+$\"", "\"12\"")
+    assert !json_ok("a = tstr .regexp \"^\\\\d+$\"", "\"d\"")
+    assert json_ok("a = tstr .regexp \"^\\u{e9}\\\\w$\"", "\"éx\"")
+    assert !json_ok("a = tstr .regexp \"^\\u{e9}\\\\w$\"", "\"é!\"")
+    assert json_ok("a = tstr .pcre \"([a-z]+)\\\\1\"", "\"abab\"")
+    assert !json_ok("a = tstr .pcre \"^([a-z]+)\\\\1$\"", "\"abcd\"")
+    assert json_ok("a = tstr .iregexp \"[a-z]{3}\"", "\"abc\"")
+    assert !json_ok("a = tstr .iregexp \"[a-z]{3}\"", "\"abcd\"")
+
+    // RFC 9165 & RFC 9741: .plus, .cat, .det, .hex, .b64u, .base10, .json
+    assert json_ok("r = 10 .plus 5", "15")
+    assert !json_ok("r = 10 .plus 5", "16")
+    assert json_ok("r = \"foo\" .cat \"bar\"", "\"foobar\"")
+    assert !json_ok("r = \"foo\" .cat \"bar\"", "\"foo\"")
+    assert json_ok("r = tstr .hexlc (bstr .size 2)", "\"dead\"")
+    assert !json_ok("r = tstr .hexlc (bstr .size 2)", "\"DEAD\"")
+    assert json_ok("r = tstr .b64u (bstr .size 3)", "\"Zm9v\"")
+    assert json_ok("r = tstr .base10 (1..100)", "\"42\"")
+    assert !json_ok("r = tstr .base10 (1..100)", "\"200\"")
+    assert json_ok("r = tstr .json { ok: true }", "\"{\\\"ok\\\":true}\"")
+    assert !json_ok("r = tstr .json { ok: true }", "\"{\\\"ok\\\":false}\"")
+}
+
+test "json_compiled_reuse_named_rule_and_recursion" {
+    let compiled = compile("""
+node = {
+    id: uint,
+    ? children: [ * node ]
+}
+leaf = { id: uint }
+""")?
+    assert compiled.entry_rule() == "node"
+    assert compiled.rule_count() == 2u64
+    assert compiled.has_rule("leaf")
+
+    let v1 = std.json.Value.parse("{\"id\": 1, \"children\": [{\"id\": 2}, {\"id\": 3, \"children\": [{\"id\": 4}]}]}")?
+    compiled.validate_json(v1)?
+
+    let v_leaf = std.json.Value.parse("{\"id\": 99}")?
+    compiled.validate_json_rule("leaf", v_leaf)?
+
+    // Error deep inside recursive structure reports exact path `$.children[1].children[0].id`
+    let bad = std.json.Value.parse("{\"id\": 1, \"children\": [{\"id\": 2}, {\"id\": 3, \"children\": [{\"id\": \"oops\"}]}]}")?
+    let err_opt: Option<ValidationError> = try {
+        compiled.validate_json(bad)?
+        .None
+    } catch {
+        ValidationError { path, rule, kind, message } => {
+            .Some(ValidationError { path, rule, kind, message })
+        },
+    }
+    let .Some(err) = err_opt else { assert false; return }
+    assert err.path == "$.children[1].children[0].id"
+    assert err.rule == "node"
+
+    // Left-recursive cycle `a = a / int` terminates cleanly and matches `int`!
+    assert json_ok("a = a / int", "42")
+    assert !json_ok("a = a / int", "\"str\"")
+}
+
+test "json_float_representability_det_and_error_formatting" {
+    // RFC 8610 §3.3 float representability in JSON
+    assert json_ok("r = float16", "0.5")
+    assert json_ok("r = float16", "0.75")
+    assert json_ok("r = float16", "65504.0")
+    assert !json_ok("r = float16", "65536.0")
+    assert !json_ok("r = float16", "1.1")
+    assert json_ok("r = float32", "1.5")
+    assert !json_ok("r = float32", "1.1")
+    assert json_ok("r = float64", "1.1")
+    assert json_ok("r = float", "1.1")
+
+    // .det dedent concatenation (RFC 9165)
+    assert json_ok("r = \"  a\\n  b\" .det \"  c\"", "\"a\\nbc\"")
+
+    // uint .size byte boundaries (RFC 8610 §3.8.1)
+    assert json_ok("r = uint .size 0", "0")
+    assert !json_ok("r = uint .size 0", "1")
+    assert json_ok("r = uint .size 2", "65535")
+    assert !json_ok("r = uint .size 2", "65536")
+    assert json_ok("r = uint .size 4", "4294967295")
+    assert !json_ok("r = uint .size 4", "4294967296")
+
+    // Verify human-readable `.format()` on all error types
+    let ce = CddlError.new(2u64, 5u64, 14u64, .UnexpectedToken, "bad token")
+    assert ce.format().contains("2:5")
+    let de = CborDecodeError.new(3u64, .UnexpectedEof, "eof")
+    assert de.format().contains("byte 3")
+    let ve = ValidationError.new("$.items[2].id", "item", .TypeMismatch, "expected uint")
+    assert ve.format() == "$.items[2].id (rule 'item'): expected uint"
+}

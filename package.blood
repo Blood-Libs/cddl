@@ -1,0 +1,13 @@
+/// Pure Blood RFC 8610 / RFC 9165 CDDL (Concise Data Definition Language) parser, AST,
+/// canonical formatter, and JSON/CBOR validator.
+/// Zero capabilities (`caps: []`), zero `unsafe`, compatible with native LLVM, BIR VM,
+/// and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "cddl"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "regex", source: .Blood }
+    ]
+}

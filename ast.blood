@@ -1,0 +1,778 @@
+/// Complete RFC 8610 / RFC 9165 / RFC 9682 Abstract Syntax Tree (`Cddl`) and
+/// canonical round-trippable formatter (`format_cddl`).
+namespace cddl
+
+/// Source location span in the input CDDL text.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    /// 0-based start byte offset (inclusive).
+    pub start: u64,
+    /// 0-based end byte offset (exclusive).
+    pub end: u64,
+    /// 1-based starting line number.
+    pub line: u64,
+    /// 1-based starting column number.
+    pub col: u64,
+}
+
+/// Empty/synthetic span for programmatic AST nodes.
+@inline
+pub fn Span.empty() -> Span {
+    Span { start: 0u64, end: 0u64, line: 1u64, col: 1u64 }
+}
+
+/// Socket/plug classification per RFC 8610 §3.9.
+@derive(Copy, Eq, Show)
+pub enum SocketPlug {
+    /// Ordinary type or group identifier.
+    None,
+    /// Type socket (`$name`).
+    Type,
+    /// Group socket (`$$name`).
+    Group,
+}
+
+/// Rule assignment operator (`=`, `/=`, `//=`).
+@derive(Copy, Eq, Show)
+pub enum AssignOp {
+    /// Plain definition (`=`).
+    Assign,
+    /// Incremental type choice extension (`/=`).
+    TypeChoiceAlt,
+    /// Incremental group choice extension (`//=`).
+    GroupChoiceAlt,
+}
+
+/// Range operator (`..` inclusive vs `...` exclusive).
+@derive(Copy, Eq, Show)
+pub enum RangeOp {
+    /// Inclusive upper bound (`lo..hi`).
+    Inclusive,
+    /// Exclusive upper bound (`lo...hi`).
+    Exclusive,
+}
+
+/// Standard RFC 8610, RFC 9165, RFC 9485, and RFC 9741 control operators.
+@derive(Copy, Eq, Show)
+pub enum ControlOp {
+    /// `.size` (RFC 8610 §3.8.1)
+    Size,
+    /// `.bits` (RFC 8610 §3.8.2)
+    Bits,
+    /// `.regexp` (RFC 8610 §3.8.3.2)
+    Regexp,
+    /// `.pcre` (RFC 8610 §3.8.3.2)
+    Pcre,
+    /// `.iregexp` (RFC 9485)
+    Iregexp,
+    /// `.cbor` (RFC 8610 §3.8.4)
+    Cbor,
+    /// `.cborseq` (RFC 8610 §3.8.4)
+    Cborseq,
+    /// `.within` (RFC 8610 §3.8.5)
+    Within,
+    /// `.and` (RFC 8610 §3.8.5)
+    And,
+    /// `.lt` (RFC 8610 §3.8.6)
+    Lt,
+    /// `.le` (RFC 8610 §3.8.6)
+    Le,
+    /// `.gt` (RFC 8610 §3.8.6)
+    Gt,
+    /// `.ge` (RFC 8610 §3.8.6)
+    Ge,
+    /// `.eq` (RFC 8610 §3.8.6)
+    Eq,
+    /// `.ne` (RFC 8610 §3.8.6)
+    Ne,
+    /// `.default` (RFC 8610 §3.8.6)
+    Default,
+    /// `.plus` (RFC 9165 §3.1)
+    Plus,
+    /// `.cat` (RFC 9165 §3.2)
+    Cat,
+    /// `.det` (RFC 9165 §3.2)
+    Det,
+    /// `.abnf` (RFC 9165 §3.3)
+    Abnf,
+    /// `.abnfb` (RFC 9165 §3.3)
+    Abnfb,
+    /// `.feature` (RFC 9165 §3.4)
+    Feature,
+    /// `.b64u` (RFC 9741)
+    B64u,
+    /// `.b64c` (RFC 9741)
+    B64c,
+    /// `.b64u-sloppy` (RFC 9741)
+    B64uSloppy,
+    /// `.b64c-sloppy` (RFC 9741)
+    B64cSloppy,
+    /// `.hex` (RFC 9741)
+    Hex,
+    /// `.hexlc` (RFC 9741)
+    Hexlc,
+    /// `.hexuc` (RFC 9741)
+    Hexuc,
+    /// `.base10` (RFC 9741)
+    Base10,
+    /// `.b32` (RFC 9741)
+    B32,
+    /// `.h32` (RFC 9741)
+    H32,
+    /// `.b45` (RFC 9741)
+    B45,
+    /// `.printf` (RFC 9741)
+    Printf,
+    /// `.json` (RFC 9741)
+    Json,
+    /// `.join` (RFC 9741)
+    Join,
+    /// `.bitfield` (draft-bormann-cbor-cddl-freezer)
+    Bitfield,
+}
+
+/// Resolve a control operator name (without the leading `.`) to `ControlOp`.
+pub fn ControlOp.from_name(name: str) -> Option<ControlOp> {
+    if name == "size" { .Some(.Size) }
+    else if name == "bits" { .Some(.Bits) }
+    else if name == "regexp" { .Some(.Regexp) }
+    else if name == "pcre" { .Some(.Pcre) }
+    else if name == "iregexp" { .Some(.Iregexp) }
+    else if name == "cbor" { .Some(.Cbor) }
+    else if name == "cborseq" { .Some(.Cborseq) }
+    else if name == "within" { .Some(.Within) }
+    else if name == "and" { .Some(.And) }
+    else if name == "lt" { .Some(.Lt) }
+    else if name == "le" { .Some(.Le) }
+    else if name == "gt" { .Some(.Gt) }
+    else if name == "ge" { .Some(.Ge) }
+    else if name == "eq" { .Some(.Eq) }
+    else if name == "ne" { .Some(.Ne) }
+    else if name == "default" { .Some(.Default) }
+    else if name == "plus" { .Some(.Plus) }
+    else if name == "cat" { .Some(.Cat) }
+    else if name == "det" { .Some(.Det) }
+    else if name == "abnf" { .Some(.Abnf) }
+    else if name == "abnfb" { .Some(.Abnfb) }
+    else if name == "feature" { .Some(.Feature) }
+    else if name == "b64u" { .Some(.B64u) }
+    else if name == "b64c" { .Some(.B64c) }
+    else if name == "b64u-sloppy" { .Some(.B64uSloppy) }
+    else if name == "b64c-sloppy" { .Some(.B64cSloppy) }
+    else if name == "hex" { .Some(.Hex) }
+    else if name == "hexlc" { .Some(.Hexlc) }
+    else if name == "hexuc" { .Some(.Hexuc) }
+    else if name == "base10" { .Some(.Base10) }
+    else if name == "b32" { .Some(.B32) }
+    else if name == "h32" { .Some(.H32) }
+    else if name == "b45" { .Some(.B45) }
+    else if name == "printf" { .Some(.Printf) }
+    else if name == "json" { .Some(.Json) }
+    else if name == "join" { .Some(.Join) }
+    else if name == "bitfield" { .Some(.Bitfield) }
+    else { .None }
+}
+
+/// Canonical `.name` representation of a `ControlOp`.
+pub fn ControlOp.as_str(op: ControlOp) -> str {
+    match op {
+        .Size => ".size",
+        .Bits => ".bits",
+        .Regexp => ".regexp",
+        .Pcre => ".pcre",
+        .Iregexp => ".iregexp",
+        .Cbor => ".cbor",
+        .Cborseq => ".cborseq",
+        .Within => ".within",
+        .And => ".and",
+        .Lt => ".lt",
+        .Le => ".le",
+        .Gt => ".gt",
+        .Ge => ".ge",
+        .Eq => ".eq",
+        .Ne => ".ne",
+        .Default => ".default",
+        .Plus => ".plus",
+        .Cat => ".cat",
+        .Det => ".det",
+        .Abnf => ".abnf",
+        .Abnfb => ".abnfb",
+        .Feature => ".feature",
+        .B64u => ".b64u",
+        .B64c => ".b64c",
+        .B64uSloppy => ".b64u-sloppy",
+        .B64cSloppy => ".b64c-sloppy",
+        .Hex => ".hex",
+        .Hexlc => ".hexlc",
+        .Hexuc => ".hexuc",
+        .Base10 => ".base10",
+        .B32 => ".b32",
+        .H32 => ".h32",
+        .B45 => ".b45",
+        .Printf => ".printf",
+        .Json => ".json",
+        .Join => ".join",
+        .Bitfield => ".bitfield",
+    }
+}
+
+/// Original syntactic encoding form of a CDDL byte string literal.
+@derive(Copy, Eq, Show)
+pub enum ByteLiteralKind {
+    /// Unqualified UTF-8 byte string `'...'`.
+    Utf8,
+    /// Base16 hex byte string `h'...'`.
+    Hex,
+    /// Base64 / base64url byte string `b64'...'`.
+    Base64,
+}
+
+/// Value literal in CDDL (integers, floats, text strings, and decoded byte strings).
+pub enum Literal {
+    /// Unsigned integer literal (`0..=2^64-1`, decimal, `0x`, or `0b`).
+    Uint(u64),
+    /// Negative integer literal stored as CBOR argument `arg` (`-1 - arg`).
+    Nint(u64),
+    /// Floating-point or hexfloat literal.
+    Float(f64),
+    /// Text string literal `"..."`.
+    Text(str),
+    /// Decoded byte string literal (`'...'`, `h'...'`, or `b64'...'`).
+    Bytes { pub kind: ByteLiteralKind, pub data: Vec<u8> },
+}
+
+impl std.Eq for Literal {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Uint(av) => if b is .Uint(bv) { av == bv } else { false },
+            .Nint(av) => if b is .Nint(bv) { av == bv } else { false },
+            .Float(av) => if b is .Float(bv) { av.to_bits() == bv.to_bits() } else { false },
+            .Text(av) => if b is .Text(bv) { av == bv } else { false },
+            .Bytes { kind: ak, data: ad } => {
+                let .Bytes { kind: bk, data: bd } = b else { return false }
+                ak == bk && std.bytes.eq(ad.view_of(), bd.view_of())
+            },
+        }
+    }
+}
+
+/// CBOR tag/head constraint after `#<major>.` (`#6.32` or RFC 9682 `#6.<type>`).
+pub enum TagConstraint {
+    /// No `.constraint` part (`#6(any)` or bare `#`).
+    None,
+    /// Literal unsigned head number (`#6.32`, `#7.25`, `#0.0x18`).
+    Literal(u64),
+    /// Type expression tag constraint (`#6.<type>`).
+    Type(Box<TypeExpr>),
+}
+
+/// Occurrence indicator attached to a group entry (`?`, `*`, `+`, `n*m`, `n*`, `*m`).
+@derive(Copy, Eq, Show)
+pub enum Occur {
+    /// Optional: `0..=1` (`?`).
+    Optional,
+    /// Zero or more: `0..∞` (`*`).
+    ZeroOrMore,
+    /// One or more: `1..∞` (`+`).
+    OneOrMore,
+    /// Explicit bounds (`n*m`, `n*`, `*m`).
+    Bounds { pub lower: Option<u64>, pub upper: Option<u64> },
+}
+
+/// Minimum required match count for an `Occur`.
+@inline
+pub fn Occur.min_count(o: Occur) -> u64 {
+    match o {
+        .Optional => 0u64,
+        .ZeroOrMore => 0u64,
+        .OneOrMore => 1u64,
+        .Bounds { lower, upper: _ } => lower ?? 0u64,
+    }
+}
+
+/// Maximum permitted match count for an `Occur` (`.None` means unbounded).
+@inline
+pub fn Occur.max_count(o: Occur) -> Option<u64> {
+    match o {
+        .Optional => .Some(1u64),
+        .ZeroOrMore => .None,
+        .OneOrMore => .None,
+        .Bounds { lower: _, upper } => upper,
+    }
+}
+
+/// Primary CDDL type expression (`type2` in RFC 8610 Appendix B).
+pub enum Type2 {
+    /// Literal value (`42`, `-1`, `3.14`, `"hi"`, `h'deadbeef'`).
+    Literal(Literal),
+    /// Named type reference with optional generic arguments (`tstr`, `foo<int, text>`, `$sock`).
+    Typename {
+        pub name: str,
+        pub socket: SocketPlug,
+        pub generic_args: Vec<Type1>,
+    },
+    /// Parenthesized type expression `( t1 / t2 )`.
+    Parenthesized(Box<TypeExpr>),
+    /// Map type `{ group }`.
+    Map(Group),
+    /// Array type `[ group ]`.
+    Array(Group),
+    /// Unwrapped group from map/array type `~typename[<args>]`.
+    Unwrap {
+        pub name: str,
+        pub socket: SocketPlug,
+        pub generic_args: Vec<Type1>,
+    },
+    /// Inline group-to-choice enumeration `&( group )`.
+    EnumGroup(Group),
+    /// Named group-to-choice enumeration `&groupname[<args>]`.
+    EnumRef {
+        pub name: str,
+        pub socket: SocketPlug,
+        pub generic_args: Vec<Type1>,
+    },
+    /// CBOR major type / tag expression (`#`, `#6.32(tstr)`, `#6(any)`, `#7.25`, `#6.<T>(any)`).
+    Tagged {
+        pub major: Option<u8>,
+        pub constraint: TagConstraint,
+        pub inner: Option<Box<TypeExpr>>,
+    },
+}
+
+/// Operator applied to a `type2` inside a `type1`: either a range or a control operator.
+pub enum TypeOp {
+    /// Range expression (`lo..hi` or `lo...hi`).
+    Range { pub op: RangeOp, pub upper: Box<Type2> },
+    /// Control operator expression (`target .ctrl controller`).
+    Control { pub op: ControlOp, pub controller: Box<Type2> },
+}
+
+/// `type1 = type2 [S (rangeop / ctlop) S type2]` per RFC 8610 Appendix B.
+pub struct Type1 {
+    pub target: Type2,
+    pub op: Option<TypeOp>,
+    pub span: Span,
+}
+
+/// `type = type1 *(S "/" S type1)` per RFC 8610 Appendix B.
+pub struct TypeExpr {
+    pub choices: Vec<Type1>,
+    pub span: Span,
+}
+
+/// Member key syntax forms per RFC 8610 §3.5.1 and §3.5.4.
+pub enum MemberKey {
+    /// Bareword key `name: T` — matches text string `"name"` and implies cut (`^`).
+    Bareword(str),
+    /// Literal value key with colon `0: T` / `"foo": T` — implies cut (`^`).
+    Value(Literal),
+    /// Arbitrary `type1` key with arrow `key => T` or `key ^ => T`.
+    Type1 { pub key_type: Box<Type1>, pub is_cut: bool },
+}
+
+/// Whether a `MemberKey` carries a cut (`^` or colon shortcut `:`).
+@inline
+pub fn MemberKey.is_cut(mk: MemberKey) -> bool {
+    match mk {
+        .Bareword(_) => true,
+        .Value(_) => true,
+        .Type1 { key_type: _, is_cut } => is_cut,
+    }
+}
+
+/// Body of a group entry (`grpent`).
+pub enum GroupEntryKind {
+    /// Key-value member (`[memberkey] type`).
+    Member { pub key: MemberKey, pub value: TypeExpr },
+    /// Unnamed type expression or rule reference (`int`, `rater-value`, `~m`, `$$ext`).
+    ValueType(TypeExpr),
+    /// Nested inline group `( group )`.
+    InlineGroup(Group),
+}
+
+/// One entry inside a `GroupChoice`, with optional occurrence indicator.
+pub struct GroupEntry {
+    pub occur: Option<Occur>,
+    pub kind: GroupEntryKind,
+    pub span: Span,
+}
+
+/// Comma/whitespace-separated sequence of `GroupEntry` items inside a `Group`.
+pub struct GroupChoice {
+    pub entries: Vec<GroupEntry>,
+    pub span: Span,
+}
+
+/// `group = grpchoice *(S "//" S grpchoice)` per RFC 8610 Appendix B.
+pub struct Group {
+    pub choices: Vec<GroupChoice>,
+    pub span: Span,
+}
+
+/// Whether a rule defines a type or a group entry.
+pub enum RuleKind {
+    /// Type rule (`typename [<params>] (= | /=) type`).
+    Type(TypeExpr),
+    /// Group rule (`groupname [<params>] (= | //=) grpent`).
+    Group(GroupEntry),
+}
+
+/// One top-level CDDL rule.
+pub struct Rule {
+    pub name: str,
+    pub socket: SocketPlug,
+    pub generic_params: Vec<str>,
+    pub assign: AssignOp,
+    pub kind: RuleKind,
+    pub span: Span,
+}
+
+/// Complete parsed CDDL document.
+pub struct Cddl {
+    pub rules: Vec<Rule>,
+}
+
+// =============================================================================
+// Canonical CDDL Formatter (`format_cddl`)
+// =============================================================================
+
+priv const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+priv const B64URL_ALPHA: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '_',
+]
+
+/// Format a parsed `Cddl` AST into canonical, re-parseable CDDL text.
+pub fn format_cddl(doc: Cddl) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..doc.rules.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        fmt_rule(doc.rules[i], mut out)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Format a single `Literal` into canonical CDDL syntax.
+pub fn format_literal(lit: Literal) -> str {
+    let out = std.bytes.Bytes.new()
+    fmt_literal(lit, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn fmt_rule(r: Rule, mut out: std.bytes.Bytes) {
+    out.push_str(r.name)
+    if !r.generic_params.is_empty() {
+        out.push_byte('<')
+        for i in 0u64..r.generic_params.len() {
+            if i > 0u64 {
+                out.push_str(", ")
+            }
+            out.push_str(r.generic_params[i])
+        }
+        out.push_byte('>')
+    }
+    match r.assign {
+        .Assign => out.push_str(" = "),
+        .TypeChoiceAlt => out.push_str(" /= "),
+        .GroupChoiceAlt => out.push_str(" //= "),
+    }
+    match r.kind {
+        .Type(te) => fmt_type_expr(te, mut out),
+        .Group(ge) => fmt_group_entry(ge, mut out),
+    }
+}
+
+priv fn fmt_type_expr(te: TypeExpr, mut out: std.bytes.Bytes) {
+    for i in 0u64..te.choices.len() {
+        if i > 0u64 {
+            out.push_str(" / ")
+        }
+        fmt_type1(te.choices[i], mut out)
+    }
+}
+
+priv fn fmt_type1(t1: Type1, mut out: std.bytes.Bytes) {
+    fmt_type2(t1.target, mut out)
+    match t1.op {
+        .None => {},
+        .Some(.Range { op, upper }) => {
+            match op {
+                .Inclusive => out.push_str(".."),
+                .Exclusive => out.push_str("..."),
+            }
+            fmt_type2(upper.view(), mut out)
+        },
+        .Some(.Control { op, controller }) => {
+            out.push_byte(' ')
+            out.push_str(ControlOp.as_str(op))
+            out.push_byte(' ')
+            fmt_type2(controller.view(), mut out)
+        },
+    }
+}
+
+priv fn fmt_generic_args(args: [Type1], mut out: std.bytes.Bytes) {
+    if args.len == 0u64 {
+        return
+    }
+    out.push_byte('<')
+    for i in 0u64..args.len {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        fmt_type1(args[i], mut out)
+    }
+    out.push_byte('>')
+}
+
+priv fn fmt_type2(t2: Type2, mut out: std.bytes.Bytes) {
+    match t2 {
+        .Literal(lit) => fmt_literal(lit, mut out),
+        .Typename { name, socket: _, generic_args } => {
+            out.push_str(name)
+            fmt_generic_args(generic_args.view_of(), mut out)
+        },
+        .Parenthesized(inner) => {
+            out.push_str("(")
+            fmt_type_expr(inner.view(), mut out)
+            out.push_str(")")
+        },
+        .Map(g) => {
+            if is_empty_group(g) {
+                out.push_str("{}")
+            } else {
+                out.push_str("{ ")
+                fmt_group(g, mut out)
+                out.push_str(" }")
+            }
+        },
+        .Array(g) => {
+            if is_empty_group(g) {
+                out.push_str("[]")
+            } else {
+                out.push_str("[ ")
+                fmt_group(g, mut out)
+                out.push_str(" ]")
+            }
+        },
+        .Unwrap { name, socket: _, generic_args } => {
+            out.push_byte('~')
+            out.push_str(name)
+            fmt_generic_args(generic_args.view_of(), mut out)
+        },
+        .EnumGroup(g) => {
+            out.push_str("&(")
+            fmt_group(g, mut out)
+            out.push_byte(')')
+        },
+        .EnumRef { name, socket: _, generic_args } => {
+            out.push_byte('&')
+            out.push_str(name)
+            fmt_generic_args(generic_args.view_of(), mut out)
+        },
+        .Tagged { major, constraint, inner } => {
+            out.push_byte('#')
+            if major is .Some(m) {
+                out.push_u64(m.to_u64())
+                match constraint {
+                    .None => {},
+                    .Literal(n) => {
+                        out.push_byte('.')
+                        out.push_u64(n)
+                    },
+                    .Type(te) => {
+                        out.push_str(".<")
+                        fmt_type_expr(te.view(), mut out)
+                        out.push_byte('>')
+                    },
+                }
+            }
+            if inner is .Some(te) {
+                out.push_byte('(')
+                fmt_type_expr(te.view(), mut out)
+                out.push_byte(')')
+            }
+        },
+    }
+}
+
+priv fn is_empty_group(g: Group) -> bool {
+    g.choices.is_empty() || (g.choices.len() == 1u64 && g.choices[0].entries.is_empty())
+}
+
+priv fn fmt_group(g: Group, mut out: std.bytes.Bytes) {
+    for i in 0u64..g.choices.len() {
+        if i > 0u64 {
+            out.push_str(" // ")
+        }
+        fmt_group_choice(g.choices[i], mut out)
+    }
+}
+
+priv fn fmt_group_choice(gc: GroupChoice, mut out: std.bytes.Bytes) {
+    for i in 0u64..gc.entries.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        fmt_group_entry(gc.entries[i], mut out)
+    }
+}
+
+priv fn fmt_group_entry(ge: GroupEntry, mut out: std.bytes.Bytes) {
+    if ge.occur is .Some(occ) {
+        fmt_occur(occ, mut out)
+        out.push_byte(' ')
+    }
+    match ge.kind {
+        .Member { key, value } => {
+            match key {
+                .Bareword(name) => {
+                    out.push_str(name)
+                    out.push_str(": ")
+                },
+                .Value(lit) => {
+                    fmt_literal(lit, mut out)
+                    out.push_str(": ")
+                },
+                .Type1 { key_type, is_cut } => {
+                    fmt_type1(key_type.view(), mut out)
+                    if is_cut {
+                        out.push_str(" ^ => ")
+                    } else {
+                        out.push_str(" => ")
+                    }
+                },
+            }
+            fmt_type_expr(value, mut out)
+        },
+        .ValueType(te) => fmt_type_expr(te, mut out),
+        .InlineGroup(g) => {
+            if is_empty_group(g) {
+                out.push_str("()")
+            } else {
+                out.push_str("( ")
+                fmt_group(g, mut out)
+                out.push_str(" )")
+            }
+        },
+    }
+}
+
+priv fn fmt_occur(occ: Occur, mut out: std.bytes.Bytes) {
+    match occ {
+        .Optional => out.push_byte('?'),
+        .ZeroOrMore => out.push_byte('*'),
+        .OneOrMore => out.push_byte('+'),
+        .Bounds { lower, upper } => {
+            if lower is .Some(lo) {
+                out.push_u64(lo)
+            }
+            out.push_byte('*')
+            if upper is .Some(hi) {
+                out.push_u64(hi)
+            }
+        },
+    }
+}
+
+priv fn fmt_literal(lit: Literal, mut out: std.bytes.Bytes) {
+    match lit {
+        .Uint(u) => out.push_u64(u),
+        .Nint(arg) => out.push_str(format_nint(arg)),
+        .Float(f) => {
+            let s: str = "${f}"
+            out.push_str(s)
+            if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+                out.push_str(".0")
+            }
+        },
+        .Text(s) => fmt_escaped_text(s, '"', mut out),
+        .Bytes { kind, data } => match kind {
+            .Utf8 => {
+                if std.bytes.is_valid_utf8(data.view_of()) {
+                    let s: str = std.text.from_utf8_lossy(data.view_of())
+                    fmt_escaped_text(s, '\'', mut out)
+                } else {
+                    fmt_hex_bstr(data.view_of(), mut out)
+                }
+            },
+            .Hex => fmt_hex_bstr(data.view_of(), mut out),
+            .Base64 => fmt_b64url_bstr(data.view_of(), mut out),
+        },
+    }
+}
+
+priv fn fmt_escaped_text(s: str, quote: u8, mut out: std.bytes.Bytes) {
+    out.push_byte(quote)
+    let bytes: [u8] = s
+    for i in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        if b == quote {
+            out.push_byte('\\')
+            out.push_byte(quote)
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0cu8 {
+            out.push_str("\\f")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+            out.push_byte(HEX_LOWER[(b & 0x0fu8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(quote)
+}
+
+priv fn fmt_hex_bstr(data: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("h'")
+    for i in 0u64..data.len {
+        let b: u8 = data[i]
+        out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+        out.push_byte(HEX_LOWER[(b & 0x0fu8).to_u64()])
+    }
+    out.push_byte('\'')
+}
+
+priv fn fmt_b64url_bstr(data: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("b64'")
+    let i: u64 = 0u64
+    let n: u64 = data.len
+    while i + 3u64 <= n {
+        let v: u64 = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64) | data[i + 2u64].to_u64()
+        out.push_byte(B64URL_ALPHA[(v >> 18u64) & 0x3fu64])
+        out.push_byte(B64URL_ALPHA[(v >> 12u64) & 0x3fu64])
+        out.push_byte(B64URL_ALPHA[(v >> 6u64) & 0x3fu64])
+        out.push_byte(B64URL_ALPHA[v & 0x3fu64])
+        i += 3u64
+    }
+    let rem: u64 = n - i
+    if rem == 1u64 {
+        let v: u64 = data[i].to_u64() << 16u64
+        out.push_byte(B64URL_ALPHA[(v >> 18u64) & 0x3fu64])
+        out.push_byte(B64URL_ALPHA[(v >> 12u64) & 0x3fu64])
+    } else if rem == 2u64 {
+        let v: u64 = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64)
+        out.push_byte(B64URL_ALPHA[(v >> 18u64) & 0x3fu64])
+        out.push_byte(B64URL_ALPHA[(v >> 12u64) & 0x3fu64])
+        out.push_byte(B64URL_ALPHA[(v >> 6u64) & 0x3fu64])
+    }
+    out.push_byte('\'')
+}

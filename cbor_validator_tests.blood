@@ -1,0 +1,275 @@
+/// Comprehensive RFC 8949 CBOR decoder & RFC 8610/9165 CBOR CDDL validator tests
+/// (porting key cases from upstream `cbor.rs`, `range_endpoints.rs`, `radix_literals.rs`,
+/// `wildcard_key_order.rs`, `map_range_keys.rs`, `base64_url.rs`, `group_sockets.rs`).
+namespace cddl
+
+priv fn from_hex(hex: str) -> Vec<u8> {
+    let b: [u8] = hex
+    let out: Vec<u8> = Vec.with_capacity(b.len / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < b.len {
+        let h0: u8 = hex_val(b[i]) ?? 0u8
+        let h1: u8 = hex_val(b[i + 1u64]) ?? 0u8
+        out.push((h0 << 4u8) | h1)
+        i += 2u64
+    }
+    out
+}
+
+priv fn cbor_ok(schema: str, hex_cbor: str) -> bool {
+    let raw = from_hex(hex_cbor)
+    try {
+        validate_cbor_from_slice(schema, raw.view_of())?
+        true
+    } catch {
+        ValidationError { .. } => false,
+    }
+}
+
+test "cbor_decoder_rfc8949_major_types_and_indefinite_length" {
+    // Major 0 & 1 integers (0, 23, 24, -1, -1000, -2^64, 2^64-1)
+    assert decode_cbor(from_hex("00").view_of())? == CborValue.Uint(0u64)
+    assert decode_cbor(from_hex("17").view_of())? == CborValue.Uint(23u64)
+    assert decode_cbor(from_hex("1818").view_of())? == CborValue.Uint(24u64)
+    assert decode_cbor(from_hex("1bffffffffffffffff").view_of())? == CborValue.Uint(0xffff_ffff_ffff_ffffu64)
+    assert decode_cbor(from_hex("20").view_of())? == CborValue.Nint(0u64) // -1
+    assert decode_cbor(from_hex("3903e7").view_of())? == CborValue.Nint(999u64) // -1000
+    assert decode_cbor(from_hex("3bffffffffffffffff").view_of())? == CborValue.Nint(0xffff_ffff_ffff_ffffu64) // -2^64
+
+    // Major 2 & 3 definite & indefinite byte/text strings
+    assert decode_cbor(from_hex("5f42010243030405ff").view_of())? == CborValue.Bytes([1u8, 2u8, 3u8, 4u8, 5u8])
+    assert decode_cbor(from_hex("7f657374726561646d696e67ff").view_of())? == CborValue.Text("streaming")
+
+    // Major 4 & 5 indefinite arrays and maps
+    let arr = decode_cbor(from_hex("9f010203ff").view_of())?
+    assert arr == CborValue.Array([CborValue.Uint(1u64), CborValue.Uint(2u64), CborValue.Uint(3u64)])
+    let mp = decode_cbor(from_hex("bf616101616202ff").view_of())?
+    assert mp is .Map(_)
+
+    // Major 6 tag
+    let tagged = decode_cbor(from_hex("d8206468747470").view_of())?
+    assert tagged == CborValue.tagged(32u64, CborValue.Text("http"))
+
+    // Major 7 booleans, null, undefined, simple values, float16/32/64
+    assert decode_cbor(from_hex("f4").view_of())? == CborValue.Bool(false)
+    assert decode_cbor(from_hex("f5").view_of())? == CborValue.Bool(true)
+    assert decode_cbor(from_hex("f6").view_of())? == CborValue.Null
+    assert decode_cbor(from_hex("f7").view_of())? == CborValue.Undefined
+    assert decode_cbor(from_hex("e0").view_of())? == CborValue.Simple(0u8)
+    assert decode_cbor(from_hex("f820").view_of())? == CborValue.Simple(32u8)
+    let f16 = decode_cbor(from_hex("f93c00").view_of())? // 1.0f16
+    let .Float { value: v16, width: w16 } = f16 else { assert false; return }
+    assert v16 == 1.0f64 && w16 == .F16
+    let f32 = decode_cbor(from_hex("fa47c35000").view_of())? // 100000.0f32
+    let .Float { value: v32, width: w32 } = f32 else { assert false; return }
+    assert v32 == 100000.0f64 && w32 == .F32
+    let f64v = decode_cbor(from_hex("fb4008000000000000").view_of())? // 3.0f64
+    let .Float { value: v64, width: w64 } = f64v else { assert false; return }
+    assert v64 == 3.0f64 && w64 == .F64
+
+    // Error cases: empty, trailing bytes, reserved AI 28, invalid 2-byte simple < 32, unexpected break
+    let e_empty: bool = try { let _ = decode_cbor(from_hex("").view_of())?; false } catch { CborDecodeError { kind: .UnexpectedEof, .. } => true, CborDecodeError { .. } => false }
+    assert e_empty
+    let e_trail: bool = try { let _ = decode_cbor(from_hex("0102").view_of())?; false } catch { CborDecodeError { kind: .TrailingBytes, .. } => true, CborDecodeError { .. } => false }
+    assert e_trail
+    let e_res: bool = try { let _ = decode_cbor(from_hex("1c").view_of())?; false } catch { CborDecodeError { kind: .ReservedAdditionalInfo, .. } => true, CborDecodeError { .. } => false }
+    assert e_res
+    let e_simp: bool = try { let _ = decode_cbor(from_hex("f818").view_of())?; false } catch { CborDecodeError { kind: .InvalidSimpleValue, .. } => true, CborDecodeError { .. } => false }
+    assert e_simp
+    let e_brk: bool = try { let _ = decode_cbor(from_hex("ff").view_of())?; false } catch { CborDecodeError { kind: .UnexpectedBreak, .. } => true, CborDecodeError { .. } => false }
+    assert e_brk
+}
+
+test "cbor_primitives_floats_and_representability" {
+    assert cbor_ok("thing = true", "f5")
+    assert !cbor_ok("thing = true", "f4")
+    assert !cbor_ok("thing = true", "f6")
+    assert cbor_ok("thing = null", "f6")
+    assert cbor_ok("thing = undefined", "f7")
+    assert cbor_ok("thing = uint", "1818")
+    assert !cbor_ok("thing = uint", "3903e7")
+    assert cbor_ok("thing = nint", "3903e7")
+    assert cbor_ok("thing = int", "3903e7")
+    assert cbor_ok("thing = bstr", "4401020304")
+    assert !cbor_ok("thing = bstr", "6449455446")
+    assert cbor_ok("thing = tstr", "6449455446")
+
+    // Float representability (RFC 8610 §3.3): 1.0 in f16 matches float16, float32, float64, float!
+    assert cbor_ok("thing = 0.0", "f90000")
+    assert !cbor_ok("thing = 0.0", "f93c00")
+    assert cbor_ok("thing = float16", "f93c00")
+    assert cbor_ok("thing = float32", "f93c00")
+    assert cbor_ok("thing = float64", "f93c00")
+    assert cbor_ok("thing = float", "f93c00")
+    assert cbor_ok("thing = float", "fa47c35000")
+    assert !cbor_ok("thing = float16", "fa47c35000") // 100000.0 exceeds binary16 max 65504
+    assert cbor_ok("thing = float32", "fa47c35000")
+    assert cbor_ok("thing = float64", "fb7e37e43c8800759c") // 1e300
+    assert !cbor_ok("thing = float32", "fb7e37e43c8800759c")
+}
+
+test "cbor_tags_and_prelude_tagged_types" {
+    // tdate = #6.0(tstr)
+    let tdate_bytes = encode_cbor(CborValue.tagged(0u64, CborValue.Text("2024-02-29T12:34:56Z")))
+    validate_cbor_from_slice("root = tdate", tdate_bytes.view_of())?
+    let bad_tdate = encode_cbor(CborValue.tagged(0u64, CborValue.Text("2023-02-29T12:34:56Z")))
+    assert !cbor_ok("root = tdate", bytes_to_hex(bad_tdate.view_of()))
+    // Untagged text must fail CBOR tdate!
+    let untagged_tdate = encode_cbor(CborValue.Text("2024-02-29T12:34:56Z"))
+    assert !cbor_ok("root = tdate", bytes_to_hex(untagged_tdate.view_of()))
+
+    // time = #6.1(number)
+    let time_bytes = encode_cbor(CborValue.tagged(1u64, CborValue.Uint(1700000000u64)))
+    validate_cbor_from_slice("root = time", time_bytes.view_of())?
+
+    // uri = #6.32(tstr)
+    let uri_bytes = encode_cbor(CborValue.tagged(32u64, CborValue.Text("https://example.org/test")))
+    validate_cbor_from_slice("root = uri", uri_bytes.view_of())?
+    validate_cbor_from_slice("root = #6.32(tstr)", uri_bytes.view_of())?
+    validate_cbor_from_slice("root = #6.0x20(tstr)", uri_bytes.view_of())?
+    validate_cbor_from_slice("root = #6.<30..40>(tstr)", uri_bytes.view_of())?
+    assert !cbor_ok("root = #6.<1..10>(tstr)", bytes_to_hex(uri_bytes.view_of()))
+
+    // b64url = #6.33(tstr) — requires tag 33 AND valid unpadded base64url
+    let b64u_ok = encode_cbor(CborValue.tagged(33u64, CborValue.Text("-_8")))
+    validate_cbor_from_slice("root = b64url", b64u_ok.view_of())?
+    let b64u_pad = encode_cbor(CborValue.tagged(33u64, CborValue.Text("Zg==")))
+    assert !cbor_ok("root = b64url", bytes_to_hex(b64u_pad.view_of()))
+    let b64u_wrong_tag = encode_cbor(CborValue.tagged(32u64, CborValue.Text("Zg")))
+    assert !cbor_ok("root = b64url", bytes_to_hex(b64u_wrong_tag.view_of()))
+
+    // biguint = #6.2(bstr), bignint = #6.3(bstr), decfrac = #6.4([int, integer])
+    let bigu = encode_cbor(CborValue.tagged(2u64, CborValue.Bytes([0x01u8, 0x00u8])))
+    validate_cbor_from_slice("root = biguint", bigu.view_of())?
+    validate_cbor_from_slice("root = unsigned", bigu.view_of())?
+    validate_cbor_from_slice("root = integer", bigu.view_of())?
+    let decf = encode_cbor(CborValue.tagged(4u64, CborValue.Array([CborValue.from_i64(-2i64), CborValue.Uint(27315u64)])))
+    validate_cbor_from_slice("root = decfrac", decf.view_of())?
+
+    // encoded-cbor = #6.24(bstr)
+    let enc_ok = encode_cbor(CborValue.tagged(24u64, CborValue.Bytes(from_hex("820102"))))
+    validate_cbor_from_slice("root = encoded-cbor", enc_ok.view_of())?
+    let enc_bad = encode_cbor(CborValue.tagged(24u64, CborValue.Bytes(from_hex("ff"))))
+    assert !cbor_ok("root = encoded-cbor", bytes_to_hex(enc_bad.view_of()))
+}
+
+test "cbor_radix_literals_and_range_endpoints" {
+    // From upstream tests/radix_literals.rs
+    assert cbor_ok("thing = 0x10", "10")
+    assert cbor_ok("thing = 0X10", "10")
+    assert cbor_ok("thing = 0b1010", "0a")
+    assert cbor_ok("thing = 0B1010", "0a")
+    assert cbor_ok("thing = 0x0f", "0f")
+    assert cbor_ok("thing = -0x10", "2f")
+    assert cbor_ok("thing = -0b101", "24")
+    assert cbor_ok("thing = 0x00..0xff", "18ff")
+    assert cbor_ok("thing = {0x10: tstr}", "a1106161")
+    assert cbor_ok("thing = {0b1010: tstr}", "a10a6161")
+    assert cbor_ok("thing = #0.0x18", "1818")
+    assert cbor_ok("thing = #6.0x20(tstr)", "d8206161")
+    assert cbor_ok("thing = #7.0x20", "f820")
+    assert cbor_ok("thing = [0x2*0x4 tstr]", "8261616162")
+    assert cbor_ok("thing = 0x1.8p+1", "fb4008000000000000")
+
+    // From upstream tests/range_endpoints.rs: -10..-3 (inclusive) and -10...-3 (exclusive)
+    assert !cbor_ok("t = -10..-3", "2a") // -11
+    assert cbor_ok("t = -10..-3", "29")  // -10
+    assert cbor_ok("t = -10..-3", "26")  // -7
+    assert cbor_ok("t = -10..-3", "22")  // -3
+    assert !cbor_ok("t = -10..-3", "21") // -2
+
+    assert !cbor_ok("t = -10...-3", "2a") // -11
+    assert cbor_ok("t = -10...-3", "29")  // -10
+    assert cbor_ok("t = -10...-3", "26")  // -7
+    assert !cbor_ok("t = -10...-3", "22") // -3 excluded!
+    assert !cbor_ok("t = -10...-3", "21") // -2
+
+    // Sign-spanning range -10..10
+    assert !cbor_ok("t = -10..10", "2a")
+    assert cbor_ok("t = -10..10", "29")
+    assert cbor_ok("t = -10..10", "00")
+    assert cbor_ok("t = -10..10", "0a")
+    assert !cbor_ok("t = -10..10", "0b")
+    // Float must NOT match integer range!
+    assert !cbor_ok("t = -10..10", "f93c00")
+}
+
+test "cbor_wildcard_key_order_range_keys_and_sockets" {
+    // From upstream tests/wildcard_key_order.rs: {"a": 1, 2: 3}
+    let mixed: str = "a26161010203"
+    assert cbor_ok("start = { * tstr => int, * int => int }", mixed)
+    assert cbor_ok("start = { * int => int, * tstr => int }", mixed)
+    assert !cbor_ok("start = { * tstr => int }", mixed)
+    assert !cbor_ok("start = { * int => int }", mixed)
+    assert !cbor_ok("start = { * tstr => int }", "a161616161")
+    assert cbor_ok("start = { * tstr => int }", "a0")
+    assert !cbor_ok("start = { + tstr => int }", "a0")
+
+    // From upstream tests/map_range_keys.rs: range keys in CBOR maps
+    let range_map: str = "m = { 0: uint, * (10..20) => uint }"
+    assert cbor_ok(range_map, "a1000a")       // {0: 10}
+    assert cbor_ok(range_map, "a2000a0a01")   // {0: 10, 10: 1}
+    assert !cbor_ok(range_map, "a2000a181501") // {0: 10, 21: 1}
+
+    // From upstream tests/group_sockets.rs
+    assert cbor_ok(r"m = { * $$s }", "a0")
+    assert !cbor_ok(r"m = { * $$s }", "a10901")
+    assert cbor_ok(r"m = { 9 => int, * $$s }", "a10901")
+    assert !cbor_ok(r"m = { + $$s }", "a0")
+    assert cbor_ok(r#"m = { * $$s }
+$$s //= ( 9 => int )"#, "a10901")
+    assert !cbor_ok(r#"m = { * $$s }
+$$s //= ( 9 => int )"#, "a109f6")
+    assert !cbor_ok(r#"m = { * $$s }
+$$s //= ( 9 => int )"#, "a10a01")
+}
+
+test "cbor_control_operators_embedded_cbor_cborseq_bits_size_and_bstr_literals" {
+    // .cbor embedded CBOR payload (like Cardano Byron `#6.24(bytes .cbor [uint, tstr])`)
+    let inner_payload = encode_cbor(CborValue.Array([CborValue.Uint(42u64), CborValue.Text("hi")]))
+    let outer_ok = encode_cbor(CborValue.tagged(24u64, CborValue.Bytes(move inner_payload)))
+    validate_cbor_from_slice("root = #6.24(bytes .cbor [uint, tstr])", outer_ok.view_of())?
+
+    let bad_inner = encode_cbor(CborValue.Array([CborValue.Text("wrong"), CborValue.Text("hi")]))
+    let outer_bad = encode_cbor(CborValue.tagged(24u64, CborValue.Bytes(move bad_inner)))
+    assert !cbor_ok("root = #6.24(bytes .cbor [uint, tstr])", bytes_to_hex(outer_bad.view_of()))
+
+    // .cborseq embedded CBOR sequence (RFC 8742)
+    let seq_raw = from_hex("01626869f5") // 1, "hi", true
+    let outer_seq = encode_cbor(CborValue.Bytes(move seq_raw))
+    validate_cbor_from_slice("root = bstr .cborseq [uint, tstr, bool]", outer_seq.view_of())?
+    assert !cbor_ok("root = bstr .cborseq [uint, uint, bool]", bytes_to_hex(outer_seq.view_of()))
+
+    // .size on bstr and uint, .bits on bstr
+    assert cbor_ok("root = bstr .size 4", "4401020304")
+    assert !cbor_ok("root = bstr .size 4", "43010203")
+    assert cbor_ok("root = bstr .bits (0 / 1 / 8)", "420301") // byte 0 = 0b11 (bits 0,1), byte 1 = 0b1 (bit 8)
+    assert !cbor_ok("root = bstr .bits (0 / 1 / 8)", "420701") // bit 2 also set!
+
+    // Decoded byte string literals `h'AA'`, `b64'qg=='`, `'abc'`
+    assert cbor_ok("m = h'AA'", "41aa")
+    assert !cbor_ok("m = h'AA'", "41ab")
+    assert cbor_ok("m = b64'qg=='", "41aa")
+    assert cbor_ok("m = b64'qg'", "41aa")
+    assert cbor_ok("m = 'abc'", "43616263")
+
+    // Indefinite-length CBOR array and map validated against CDDL
+    assert cbor_ok("root = [ + uint ]", "9f010203ff")
+    assert cbor_ok("root = { a: uint, b: uint }", "bf616101616202ff")
+
+    // Incremental numeric choices with generics (upstream incremental_type_choices.rs)
+    let gen_inc: str = "root = [t<1>, t<2>]\nt<T> = uint .eq T\nt<T> /= uint .eq 3"
+    assert cbor_ok(gen_inc, "820102")
+    assert cbor_ok(gen_inc, "820302")
+    assert !cbor_ok(gen_inc, "820402")
+}
+
+priv fn bytes_to_hex(bs: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+        out.push_byte(HEX_LOWER[(b & 0x0fu8).to_u64()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

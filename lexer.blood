@@ -1,0 +1,1056 @@
+/// Zero-copy `[u8]` lexer for RFC 8610 / RFC 9165 / RFC 9682 CDDL.
+namespace cddl
+
+/// Lexed CDDL token payload.
+pub enum TokenKind {
+    /// End of input.
+    Eof,
+    /// Identifier (`typename`, `groupname`, or `bareword`), with socket classification.
+    Ident { pub name: str, pub socket: SocketPlug },
+    /// Control operator (`.size`, `.regexp`, `.lt`, ...).
+    Control(ControlOp),
+    /// Unsigned integer literal (decimal, `0x`, or `0b`).
+    Uint(u64),
+    /// Negative integer literal stored as CBOR argument `arg = -v - 1`.
+    Nint(u64),
+    /// Decimal float or hexfloat literal.
+    Float(f64),
+    /// Decoded text string literal `"..."`.
+    Text(str),
+    /// Decoded byte string literal (`'...'`, `h'...'`, `b64'...'`, `h"..."`).
+    Bytes { pub kind: ByteLiteralKind, pub data: Vec<u8> },
+    /// Bare `#` (any CBOR data item).
+    HashAny,
+    /// `#<major>` with no `.` constraint (`#6(any)` or `#0`).
+    HashMajor(u8),
+    /// `#<major>.<uint>` (`#6.32`, `#6.0x20`, `#7.25`, `#0.0x18`).
+    HashMajorVal { pub major: u8, pub value: u64 },
+    /// `#<major>.<` (RFC 9682 type-constrained tag; parser reads `TypeExpr` and `>`).
+    HashMajorType(u8),
+    /// `=`
+    Assign,
+    /// `/=`
+    TypeChoiceAlt,
+    /// `//=`
+    GroupChoiceAlt,
+    /// `/`
+    Slash,
+    /// `//`
+    DoubleSlash,
+    /// `..`
+    RangeInclusive,
+    /// `...`
+    RangeExclusive,
+    /// `=>`
+    Arrow,
+    /// `:`
+    Colon,
+    /// `^`
+    Caret,
+    /// `,`
+    Comma,
+    /// `?`
+    Question,
+    /// `*`
+    Star,
+    /// `+`
+    Plus,
+    /// `~`
+    Tilde,
+    /// `&`
+    Ampersand,
+    /// `(`
+    LParen,
+    /// `)`
+    RParen,
+    /// `{`
+    LBrace,
+    /// `}`
+    RBrace,
+    /// `[`
+    LBracket,
+    /// `]`
+    RBracket,
+    /// `<`
+    LAngle,
+    /// `>`
+    RAngle,
+}
+
+/// One token with its exact byte span and 1-based line/column.
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+/// Lexer cursor state over raw UTF-8 CDDL bytes.
+@derive(Copy)
+priv struct LexerState {
+    priv pos: u64,
+    priv line: u64,
+    priv col: u64,
+}
+
+/// Tokenize a complete CDDL source text into a `Vec<Token>` terminated by `TokenKind.Eof`.
+pub fn tokenize(src: str) -> Vec<Token> fails { CddlError } {
+    tokenize_bytes(src)?
+}
+
+/// Tokenize raw UTF-8 CDDL bytes into a `Vec<Token>` terminated by `TokenKind.Eof`.
+pub fn tokenize_bytes(bytes: [u8]) -> Vec<Token> fails { CddlError } {
+    if !std.bytes.is_valid_utf8(bytes) {
+        fail CddlError.new(1u64, 1u64, 0u64, .InvalidUtf8, "CDDL input is not valid UTF-8")
+    }
+    let st = LexerState { pos: 0u64, line: 1u64, col: 1u64 }
+    let out: Vec<Token> = Vec.new()
+    while true {
+        skip_ws_and_comments(bytes, mut st)
+        if st.pos >= bytes.len {
+            let sp = Span { start: st.pos, end: st.pos, line: st.line, col: st.col }
+            out.push(Token { kind: .Eof, span: sp })
+            break
+        }
+        let tok = next_token(bytes, mut st)?
+        out.push(move tok)
+    }
+    out
+}
+
+@inline
+priv fn advance(bytes: [u8], mut st: LexerState) -> u8 {
+    let b: u8 = bytes[st.pos]
+    st.pos += 1u64
+    if b == '\n' {
+        st.line += 1u64
+        st.col = 1u64
+    } else {
+        st.col += 1u64
+    }
+    b
+}
+
+priv fn skip_ws_and_comments(bytes: [u8], mut st: LexerState) {
+    while st.pos < bytes.len {
+        let b: u8 = bytes[st.pos]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            let _ = advance(bytes, mut st)
+        } else if b == ';' {
+            while st.pos < bytes.len && bytes[st.pos] != '\n' {
+                let _ = advance(bytes, mut st)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline
+priv fn is_ealpha(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '@' || b == '_' || b == '$'
+}
+
+@inline
+priv fn is_id_cont(b: u8) -> bool {
+    is_ealpha(b) || is_ascii_digit(b)
+}
+
+@inline
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10u8 + (b - 'a'))
+    } else if b >= 'A' && b <= 'F' {
+        .Some(10u8 + (b - 'A'))
+    } else {
+        .None
+    }
+}
+
+priv fn next_token(bytes: [u8], mut st: LexerState) -> Token fails { CddlError } {
+    let start: u64 = st.pos
+    let line: u64 = st.line
+    let col: u64 = st.col
+    let b: u8 = bytes[start]
+
+    // Single-character delimiters & operators
+    if b == '(' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .LParen, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == ')' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .RParen, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == '{' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .LBrace, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == '}' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .RBrace, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == '[' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .LBracket, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == ']' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .RBracket, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == '<' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .LAngle, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == '>' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .RAngle, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == ',' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .Comma, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == ':' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .Colon, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == '^' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .Caret, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == '?' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .Question, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == '*' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .Star, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == '+' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .Plus, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == '~' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .Tilde, span: Span { start, end: st.pos, line, col } }
+    }
+    if b == '&' {
+        let _ = advance(bytes, mut st)
+        return Token { kind: .Ampersand, span: Span { start, end: st.pos, line, col } }
+    }
+
+    // `=` or `=>`
+    if b == '=' {
+        let _ = advance(bytes, mut st)
+        if st.pos < bytes.len && bytes[st.pos] == '>' {
+            let _ = advance(bytes, mut st)
+            return Token { kind: .Arrow, span: Span { start, end: st.pos, line, col } }
+        }
+        return Token { kind: .Assign, span: Span { start, end: st.pos, line, col } }
+    }
+
+    // `/`, `/=`, `//`, `//=`
+    if b == '/' {
+        let _ = advance(bytes, mut st)
+        if st.pos < bytes.len && bytes[st.pos] == '/' {
+            let _ = advance(bytes, mut st)
+            if st.pos < bytes.len && bytes[st.pos] == '=' {
+                let _ = advance(bytes, mut st)
+                return Token { kind: .GroupChoiceAlt, span: Span { start, end: st.pos, line, col } }
+            }
+            return Token { kind: .DoubleSlash, span: Span { start, end: st.pos, line, col } }
+        }
+        if st.pos < bytes.len && bytes[st.pos] == '=' {
+            let _ = advance(bytes, mut st)
+            return Token { kind: .TypeChoiceAlt, span: Span { start, end: st.pos, line, col } }
+        }
+        return Token { kind: .Slash, span: Span { start, end: st.pos, line, col } }
+    }
+
+    // `...`, `..`, or control operator `.name`
+    if b == '.' {
+        if start + 1u64 < bytes.len && bytes[start + 1u64] == '.' {
+            let _ = advance(bytes, mut st)
+            let _ = advance(bytes, mut st)
+            if st.pos < bytes.len && bytes[st.pos] == '.' {
+                let _ = advance(bytes, mut st)
+                return Token { kind: .RangeExclusive, span: Span { start, end: st.pos, line, col } }
+            }
+            return Token { kind: .RangeInclusive, span: Span { start, end: st.pos, line, col } }
+        }
+        return lex_control_op(bytes, mut st, start, line, col)?
+    }
+
+    // `#` CBOR major types & tags
+    if b == '#' {
+        return lex_hash_tag(bytes, mut st, start, line, col)?
+    }
+
+    // Text string `"..."`
+    if b == '"' {
+        return lex_text_string(bytes, mut st, start, line, col)?
+    }
+
+    // Unqualified UTF-8 byte string `'...'`
+    if b == '\'' {
+        return lex_utf8_bstr(bytes, mut st, start, line, col)?
+    }
+
+    // Prefixed byte strings `h'...'`, `h"..."`, `b64'...'` (case-insensitive prefix per RFC 8610 ABNF)
+    if (b == 'h' || b == 'H') && start + 1u64 < bytes.len && (bytes[start + 1u64] == '\'' || bytes[start + 1u64] == '"') {
+        let quote: u8 = bytes[start + 1u64]
+        let _ = advance(bytes, mut st)
+        let _ = advance(bytes, mut st)
+        return lex_hex_bstr(bytes, mut st, quote, start, line, col)?
+    }
+    if (b == 'b' || b == 'B') && start + 3u64 < bytes.len
+        && bytes[start + 1u64] == '6' && bytes[start + 2u64] == '4' && bytes[start + 3u64] == '\'' {
+        let _ = advance(bytes, mut st)
+        let _ = advance(bytes, mut st)
+        let _ = advance(bytes, mut st)
+        let _ = advance(bytes, mut st)
+        return lex_b64_bstr(bytes, mut st, start, line, col)?
+    }
+
+    // Numbers: positive or negative integers, radix ints, floats, hexfloats
+    if is_ascii_digit(b) || (b == '-' && start + 1u64 < bytes.len && is_ascii_digit(bytes[start + 1u64])) {
+        return lex_number(bytes, mut st, start, line, col)?
+    }
+
+    // Identifiers (including `$socket` and `$$group-socket`)
+    if is_ealpha(b) {
+        return lex_ident(bytes, mut st, start, line, col)?
+    }
+
+    fail CddlError.new(line, col, start, .UnexpectedChar, "unexpected byte 0x${byte_hex(b)}")
+}
+
+priv fn byte_hex(b: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+    out.push_byte(HEX_LOWER[(b & 0x0fu8).to_u64()])
+    try { out.to_str()? } catch { std.Malformed { .. } => "??" }
+}
+
+priv fn lex_control_op(bytes: [u8], mut st: LexerState, start: u64, line: u64, col: u64) -> Token fails { CddlError } {
+    let _ = advance(bytes, mut st) // consume '.'
+    let name_start: u64 = st.pos
+    if st.pos >= bytes.len || !is_ealpha(bytes[st.pos]) {
+        fail CddlError.new(line, col, start, .InvalidControlOperator, "expected control operator name after '.'")
+    }
+    while st.pos < bytes.len {
+        let c: u8 = bytes[st.pos]
+        if is_id_cont(c) {
+            let _ = advance(bytes, mut st)
+        } else if (c == '-' || c == '.') && st.pos + 1u64 < bytes.len && is_id_cont(bytes[st.pos + 1u64]) {
+            let _ = advance(bytes, mut st)
+        } else {
+            break
+        }
+    }
+    let name: str = try { std.text.from_utf8_slice(bytes[name_start..st.pos])? } catch {
+        std.Malformed { .. } => fail CddlError.new(line, col, start, .InvalidUtf8, "invalid UTF-8 in control operator"),
+    }
+    match ControlOp.from_name(name) {
+        .Some(op) => Token { kind: .Control(op), span: Span { start, end: st.pos, line, col } },
+        .None => fail CddlError.new(line, col, start, .InvalidControlOperator, "unknown control operator '.${name}'"),
+    }
+}
+
+priv fn lex_hash_tag(bytes: [u8], mut st: LexerState, start: u64, line: u64, col: u64) -> Token fails { CddlError } {
+    let _ = advance(bytes, mut st) // consume '#'
+    if st.pos >= bytes.len || !is_ascii_digit(bytes[st.pos]) {
+        return Token { kind: .HashAny, span: Span { start, end: st.pos, line, col } }
+    }
+    let d: u8 = advance(bytes, mut st)
+    let major: u8 = d - '0'
+    if major > 7u8 {
+        fail CddlError.new(line, col, start, .InvalidTag, "CBOR major type #${major} must be in 0..=7")
+    }
+    if st.pos < bytes.len && bytes[st.pos] == '.' {
+        // Distinguish `#6.32` / `#6.<type>` from `#6..` (range operator!)
+        if st.pos + 1u64 < bytes.len && bytes[st.pos + 1u64] == '.' {
+            return Token { kind: .HashMajor(major), span: Span { start, end: st.pos, line, col } }
+        }
+        let _ = advance(bytes, mut st) // consume '.'
+        if st.pos < bytes.len && bytes[st.pos] == '<' {
+            let _ = advance(bytes, mut st) // consume '<'
+            return Token { kind: .HashMajorType(major), span: Span { start, end: st.pos, line, col } }
+        }
+        if st.pos >= bytes.len || !is_ascii_digit(bytes[st.pos]) {
+            fail CddlError.new(line, col, st.pos, .InvalidTag, "expected unsigned integer or '<type>' after '#${major}.'")
+        }
+        let head_val: u64 = lex_uint_raw(bytes, mut st, line, col)?
+        return Token {
+            kind: .HashMajorVal { major, value: head_val },
+            span: Span { start, end: st.pos, line, col },
+        }
+    }
+    Token { kind: .HashMajor(major), span: Span { start, end: st.pos, line, col } }
+}
+
+/// Parse an unsigned integer (decimal, `0x` hex, or `0b` bin) starting at `st.pos`.
+priv fn lex_uint_raw(bytes: [u8], mut st: LexerState, line: u64, col: u64) -> u64 fails { CddlError } {
+    let start: u64 = st.pos
+    if bytes[start] == '0' && start + 1u64 < bytes.len {
+        let p: u8 = bytes[start + 1u64]
+        if p == 'x' || p == 'X' {
+            if start + 2u64 >= bytes.len || hex_val(bytes[start + 2u64]).is_none() {
+                fail CddlError.new(line, col, start, .InvalidNumber, "expected hex digits after 0x")
+            }
+            let _ = advance(bytes, mut st)
+            let _ = advance(bytes, mut st)
+            let acc: u64 = 0u64
+            while st.pos < bytes.len {
+                let h = hex_val(bytes[st.pos])
+                match h {
+                    .Some(dv) => {
+                        if acc > 0x0fff_ffff_ffff_ffffu64 {
+                            fail CddlError.new(line, col, start, .InvalidNumber, "hex integer overflow")
+                        }
+                        acc = (acc << 4u64) | dv.to_u64()
+                        let _ = advance(bytes, mut st)
+                    },
+                    .None => break,
+                }
+            }
+            return acc
+        }
+        if p == 'b' || p == 'B' {
+            if start + 2u64 >= bytes.len || (bytes[start + 2u64] != '0' && bytes[start + 2u64] != '1') {
+                fail CddlError.new(line, col, start, .InvalidNumber, "expected binary digits after 0b")
+            }
+            let _ = advance(bytes, mut st)
+            let _ = advance(bytes, mut st)
+            let acc: u64 = 0u64
+            while st.pos < bytes.len && (bytes[st.pos] == '0' || bytes[st.pos] == '1') {
+                if acc > 0x7fff_ffff_ffff_ffffu64 {
+                    fail CddlError.new(line, col, start, .InvalidNumber, "binary integer overflow")
+                }
+                acc = (acc << 1u64) | (bytes[st.pos] - '0').to_u64()
+                let _ = advance(bytes, mut st)
+            }
+            return acc
+        }
+    }
+    let acc: u64 = 0u64
+    let first: u8 = bytes[st.pos]
+    let _ = advance(bytes, mut st)
+    if first == '0' {
+        return 0u64
+    }
+    acc = (first - '0').to_u64()
+    while st.pos < bytes.len && is_ascii_digit(bytes[st.pos]) {
+        let d: u64 = (bytes[st.pos] - '0').to_u64()
+        if acc > 1844674407370955161u64 || (acc == 1844674407370955161u64 && d > 5u64) {
+            fail CddlError.new(line, col, start, .InvalidNumber, "decimal integer overflow")
+        }
+        acc = acc * 10u64 + d
+        let _ = advance(bytes, mut st)
+    }
+    acc
+}
+
+priv fn lex_number(bytes: [u8], mut st: LexerState, start: u64, line: u64, col: u64) -> Token fails { CddlError } {
+    let negative: bool = false
+    if bytes[st.pos] == '-' {
+        negative = true
+        let _ = advance(bytes, mut st)
+    }
+    let num_start: u64 = st.pos
+
+    // Check for `0x` / `0X` (hex int or hexfloat) and `0b` / `0B` (binary int)
+    if bytes[num_start] == '0' && num_start + 1u64 < bytes.len {
+        let p: u8 = bytes[num_start + 1u64]
+        if p == 'x' || p == 'X' {
+            return lex_hex_or_hexfloat(bytes, mut st, negative, start, line, col)?
+        }
+        if p == 'b' || p == 'B' {
+            let mag: u64 = lex_uint_raw(bytes, mut st, line, col)?
+            return make_int_token(negative, mag, start, st.pos, line, col)
+        }
+    }
+
+    // Decimal mantissa (no leading zeros except plain `0`, per RFC 8610 Appendix B)
+    let first: u8 = advance(bytes, mut st)
+    if first != '0' {
+        while st.pos < bytes.len && is_ascii_digit(bytes[st.pos]) {
+            let _ = advance(bytes, mut st)
+        }
+    }
+
+    // Check for float fraction `.DIGIT+` (must NOT consume `..` range op!)
+    let is_float: bool = false
+    if st.pos + 1u64 < bytes.len && bytes[st.pos] == '.' && is_ascii_digit(bytes[st.pos + 1u64]) {
+        is_float = true
+        let _ = advance(bytes, mut st) // consume '.'
+        while st.pos < bytes.len && is_ascii_digit(bytes[st.pos]) {
+            let _ = advance(bytes, mut st)
+        }
+    }
+
+    // Check for exponent `(e|E) ['+'|'-'] DIGIT+`
+    if st.pos < bytes.len && (bytes[st.pos] == 'e' || bytes[st.pos] == 'E') {
+        let ep: u64 = st.pos + 1u64
+        if ep < bytes.len && (bytes[ep] == '+' || bytes[ep] == '-') {
+            ep += 1u64
+        }
+        if ep < bytes.len && is_ascii_digit(bytes[ep]) {
+            is_float = true
+            let _ = advance(bytes, mut st) // 'e'/'E'
+            if st.pos < bytes.len && (bytes[st.pos] == '+' || bytes[st.pos] == '-') {
+                let _ = advance(bytes, mut st)
+            }
+            while st.pos < bytes.len && is_ascii_digit(bytes[st.pos]) {
+                let _ = advance(bytes, mut st)
+            }
+        } else {
+            fail CddlError.new(line, col, start, .InvalidNumber, "malformed exponent in float literal")
+        }
+    }
+
+    let raw: str = try { std.text.from_utf8_slice(bytes[start..st.pos])? } catch {
+        std.Malformed { .. } => fail CddlError.new(line, col, start, .InvalidUtf8, "invalid UTF-8 in number"),
+    }
+    if is_float {
+        let f: f64 = try { std.num.parse_f64(raw)? } catch {
+            std.Malformed { .. } => fail CddlError.new(line, col, start, .InvalidNumber, "invalid float literal '${raw}'"),
+        }
+        return Token { kind: .Float(f), span: Span { start, end: st.pos, line, col } }
+    }
+
+    // Exact decimal integer (supporting up to 2^64-1 positive and -2^64 negative)
+    if negative {
+        if raw == "-0" {
+            return Token { kind: .Uint(0u64), span: Span { start, end: st.pos, line, col } }
+        }
+        if raw == "-18446744073709551616" {
+            return Token { kind: .Nint(0xffff_ffff_ffff_ffffu64), span: Span { start, end: st.pos, line, col } }
+        }
+        match parse_decimal_u64(bytes, num_start, st.pos) {
+            .Some(mag) => return make_int_token(true, mag, start, st.pos, line, col),
+            .None => fail CddlError.new(line, col, start, .InvalidNumber, "negative integer out of CBOR 64-bit range '${raw}'"),
+        }
+    }
+    match parse_decimal_u64(bytes, num_start, st.pos) {
+        .Some(mag) => Token { kind: .Uint(mag), span: Span { start, end: st.pos, line, col } },
+        .None => fail CddlError.new(line, col, start, .InvalidNumber, "unsigned integer out of 64-bit range '${raw}'"),
+    }
+}
+
+priv fn make_int_token(negative: bool, mag: u64, start: u64, end: u64, line: u64, col: u64) -> Token {
+    if !negative || mag == 0u64 {
+        Token { kind: .Uint(mag), span: Span { start, end, line, col } }
+    } else {
+        Token { kind: .Nint(mag - 1u64), span: Span { start, end, line, col } }
+    }
+}
+
+priv fn lex_hex_or_hexfloat(
+    bytes: [u8],
+    mut st: LexerState,
+    negative: bool,
+    start: u64,
+    line: u64,
+    col: u64,
+) -> Token fails { CddlError } {
+    // Consume `0x` / `0X`
+    let _ = advance(bytes, mut st)
+    let _ = advance(bytes, mut st)
+    let int_start: u64 = st.pos
+    while st.pos < bytes.len && hex_val(bytes[st.pos]).is_some() {
+        let _ = advance(bytes, mut st)
+    }
+    let int_end: u64 = st.pos
+    if int_end == int_start {
+        fail CddlError.new(line, col, start, .InvalidNumber, "expected hexadecimal digits after 0x")
+    }
+
+    // Check for fractional hex digits `.HEX+` (not `..`)
+    let frac_start: u64 = st.pos
+    let frac_end: u64 = st.pos
+    let has_dot: bool = false
+    if st.pos + 1u64 < bytes.len && bytes[st.pos] == '.' && hex_val(bytes[st.pos + 1u64]).is_some() {
+        has_dot = true
+        let _ = advance(bytes, mut st) // consume '.'
+        frac_start = st.pos
+        while st.pos < bytes.len && hex_val(bytes[st.pos]).is_some() {
+            let _ = advance(bytes, mut st)
+        }
+        frac_end = st.pos
+    }
+
+    // Check for binary exponent `p|P ['+'|'-'] DIGIT+`
+    let has_p: bool = st.pos < bytes.len && (bytes[st.pos] == 'p' || bytes[st.pos] == 'P')
+    if has_dot && !has_p {
+        fail CddlError.new(line, col, start, .InvalidNumber, "hexfloat requires binary exponent 'p'")
+    }
+    if has_p {
+        let _ = advance(bytes, mut st) // consume 'p'/'P'
+        let exp_neg: bool = false
+        if st.pos < bytes.len && (bytes[st.pos] == '+' || bytes[st.pos] == '-') {
+            exp_neg = bytes[st.pos] == '-'
+            let _ = advance(bytes, mut st)
+        }
+        let exp_start: u64 = st.pos
+        let exp_mag: i64 = 0i64
+        while st.pos < bytes.len && is_ascii_digit(bytes[st.pos]) {
+            let d: i64 = (bytes[st.pos] - '0').to_i64()
+            if exp_mag < 1_000_000i64 {
+                exp_mag = exp_mag * 10i64 + d
+            }
+            let _ = advance(bytes, mut st)
+        }
+        if st.pos == exp_start {
+            fail CddlError.new(line, col, start, .InvalidNumber, "expected digits in hexfloat exponent")
+        }
+        let exp_p: i64 = if exp_neg { -exp_mag } else { exp_mag }
+        let val: f64 = eval_hexfloat(bytes, int_start, int_end, frac_start, frac_end, exp_p, negative)
+        return Token { kind: .Float(val), span: Span { start, end: st.pos, line, col } }
+    }
+
+    // Plain hex integer
+    let acc: u64 = 0u64
+    for i in int_start..int_end {
+        let dv: u64 = (hex_val(bytes[i]) ?? 0u8).to_u64()
+        if acc > 0x0fff_ffff_ffff_ffffu64 {
+            fail CddlError.new(line, col, start, .InvalidNumber, "hex integer overflow")
+        }
+        acc = (acc << 4u64) | dv
+    }
+    make_int_token(negative, acc, start, st.pos, line, col)
+}
+
+/// Evaluate `[-] 0x<int>[.<frac>]p<exp_p>` to IEEE 754 `f64` using pure portable math.
+priv fn eval_hexfloat(
+    bytes: [u8],
+    int_start: u64,
+    int_end: u64,
+    frac_start: u64,
+    frac_end: u64,
+    exp_p: i64,
+    negative: bool,
+) -> f64 {
+    let sig: f64 = 0.0f64
+    let extra_exp: i64 = 0i64
+    let sig_digits: u64 = 0u64
+    for i in int_start..int_end {
+        let dv: u64 = (hex_val(bytes[i]) ?? 0u8).to_u64()
+        if sig_digits == 0u64 && dv == 0u64 {
+            continue
+        }
+        if sig_digits < 15u64 {
+            sig = sig * 16.0f64 + dv.to_f64()
+            sig_digits += 1u64
+        } else {
+            extra_exp += 4i64
+        }
+    }
+    let frac_shift: i64 = 0i64
+    for i in frac_start..frac_end {
+        let dv: u64 = (hex_val(bytes[i]) ?? 0u8).to_u64()
+        if sig_digits == 0u64 && dv == 0u64 {
+            frac_shift += 4i64
+            continue
+        }
+        if sig_digits < 15u64 {
+            sig = sig * 16.0f64 + dv.to_f64()
+            sig_digits += 1u64
+            frac_shift += 4i64
+        }
+    }
+    if sig == 0.0f64 {
+        return if negative { -0.0f64 } else { 0.0f64 }
+    }
+    let total_exp: i64 = exp_p + extra_exp - frac_shift
+    let scaled: f64 = scale_pow2_f64(sig, total_exp)
+    if negative { -scaled } else { scaled }
+}
+
+/// Multiply `x` by `2^exp` safely across the full IEEE 754 binary64 exponent range.
+priv fn scale_pow2_f64(x: f64, exp: i64) -> f64 {
+    let v: f64 = x
+    let e: i64 = exp
+    while e > 512i64 {
+        v = v * std.f64.from_bits(0x5ff0_0000_0000_0000u64) // 2^512
+        e -= 512i64
+    }
+    while e < -512i64 {
+        v = v * std.f64.from_bits(0x1ff0_0000_0000_0000u64) // 2^-512
+        e += 512i64
+    }
+    let factor_exp: u64 = (1023i64 + e).to_u64()
+    v * std.f64.from_bits(factor_exp << 52u64)
+}
+
+priv fn lex_ident(bytes: [u8], mut st: LexerState, start: u64, line: u64, col: u64) -> Token fails { CddlError } {
+    let _ = advance(bytes, mut st)
+    while st.pos < bytes.len {
+        let c: u8 = bytes[st.pos]
+        if is_id_cont(c) {
+            let _ = advance(bytes, mut st)
+        } else if (c == '-' || c == '.') && st.pos + 1u64 < bytes.len && is_id_cont(bytes[st.pos + 1u64]) {
+            let _ = advance(bytes, mut st)
+        } else {
+            break
+        }
+    }
+    let name: str = try { std.text.from_utf8_slice(bytes[start..st.pos])? } catch {
+        std.Malformed { .. } => fail CddlError.new(line, col, start, .InvalidUtf8, "invalid UTF-8 in identifier"),
+    }
+    let socket: SocketPlug = classify_socket(bytes, start, st.pos)
+    Token { kind: .Ident { name, socket }, span: Span { start, end: st.pos, line, col } }
+}
+
+priv fn classify_socket(bytes: [u8], start: u64, end: u64) -> SocketPlug {
+    let n: u64 = end - start
+    if n >= 3u64 && bytes[start] == '$' && bytes[start + 1u64] == '$' && is_ealpha(bytes[start + 2u64]) {
+        return .Group
+    }
+    if n >= 2u64 && bytes[start] == '$' && bytes[start + 1u64] != '$' && is_ealpha(bytes[start + 1u64]) {
+        return .Type
+    }
+    .None
+}
+
+priv fn lex_text_string(bytes: [u8], mut st: LexerState, start: u64, line: u64, col: u64) -> Token fails { CddlError } {
+    let _ = advance(bytes, mut st) // opening '"'
+    let buf = std.bytes.Bytes.new()
+    while true {
+        if st.pos >= bytes.len {
+            fail CddlError.new(line, col, start, .UnterminatedString, "unterminated text string literal")
+        }
+        let b: u8 = advance(bytes, mut st)
+        if b == '"' {
+            break
+        }
+        if b == '\\' {
+            lex_escape_into(bytes, mut st, mut buf, line, col)?
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    let s: str = try { buf.to_str()? } catch {
+        std.Malformed { .. } => fail CddlError.new(line, col, start, .InvalidUtf8, "invalid UTF-8 in text string"),
+    }
+    Token { kind: .Text(move s), span: Span { start, end: st.pos, line, col } }
+}
+
+priv fn lex_utf8_bstr(bytes: [u8], mut st: LexerState, start: u64, line: u64, col: u64) -> Token fails { CddlError } {
+    let _ = advance(bytes, mut st) // opening '\''
+    let buf = std.bytes.Bytes.new()
+    while true {
+        if st.pos >= bytes.len {
+            fail CddlError.new(line, col, start, .UnterminatedByteString, "unterminated byte string literal")
+        }
+        let b: u8 = advance(bytes, mut st)
+        if b == '\'' {
+            break
+        }
+        if b == '\\' {
+            lex_escape_into(bytes, mut st, mut buf, line, col)?
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    let data: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    Token {
+        kind: .Bytes { kind: .Utf8, data: move data },
+        span: Span { start, end: st.pos, line, col },
+    }
+}
+
+priv fn lex_escape_into(
+    bytes: [u8],
+    mut st: LexerState,
+    mut buf: std.bytes.Bytes,
+    line: u64,
+    col: u64,
+) fails { CddlError } {
+    if st.pos >= bytes.len {
+        fail CddlError.new(line, col, st.pos, .InvalidEscape, "unexpected EOF inside escape sequence")
+    }
+    let esc_pos: u64 = st.pos
+    let e: u8 = advance(bytes, mut st)
+    if e == '"' { buf.push_byte('"') }
+    else if e == '\'' { buf.push_byte('\'') }
+    else if e == '\\' { buf.push_byte('\\') }
+    else if e == '/' { buf.push_byte('/') }
+    else if e == 'b' { buf.push_byte(0x08u8) }
+    else if e == 'f' { buf.push_byte(0x0cu8) }
+    else if e == 'n' { buf.push_byte('\n') }
+    else if e == 'r' { buf.push_byte('\r') }
+    else if e == 't' { buf.push_byte('\t') }
+    else if e == 'u' {
+        if st.pos < bytes.len && bytes[st.pos] == '{' {
+            // RFC 9682 `\u{hex}`
+            let _ = advance(bytes, mut st)
+            let cp: u32 = 0u32
+            let digits: u64 = 0u64
+            while st.pos < bytes.len && bytes[st.pos] != '}' {
+                let h = hex_val(bytes[st.pos])
+                match h {
+                    .Some(dv) => {
+                        let _ = advance(bytes, mut st)
+                        digits += 1u64
+                        if digits > 6u64 {
+                            fail CddlError.new(st.line, st.col, esc_pos, .InvalidEscape, "Unicode escape \\u{...} exceeds 6 hex digits")
+                        }
+                        cp = (cp << 4u32) | dv.to_u32()
+                    },
+                    .None => fail CddlError.new(st.line, st.col, st.pos, .InvalidEscape, "invalid hex digit in \\u{...} escape"),
+                }
+            }
+            if st.pos >= bytes.len || bytes[st.pos] != '}' || digits == 0u64 {
+                fail CddlError.new(st.line, st.col, esc_pos, .InvalidEscape, "malformed \\u{...} escape")
+            }
+            let _ = advance(bytes, mut st) // consume '}'
+            if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                fail CddlError.new(st.line, st.col, esc_pos, .InvalidEscape, "invalid Unicode scalar in \\u{...} escape")
+            }
+            push_utf8_scalar(mut buf, cp)
+        } else {
+            let u1: u32 = read_hex4(bytes, mut st, esc_pos)?
+            if u1 >= 0xd800u32 && u1 <= 0xdbffu32 {
+                // High surrogate: must be followed by \uXXXX low surrogate
+                if st.pos + 2u64 > bytes.len || bytes[st.pos] != '\\' || bytes[st.pos + 1u64] != 'u' {
+                    fail CddlError.new(st.line, st.col, esc_pos, .InvalidEscape, "unpaired high surrogate in \\u escape")
+                }
+                let _ = advance(bytes, mut st)
+                let _ = advance(bytes, mut st)
+                let u2: u32 = read_hex4(bytes, mut st, esc_pos)?
+                if u2 < 0xdc00u32 || u2 > 0xdfffu32 {
+                    fail CddlError.new(st.line, st.col, esc_pos, .InvalidEscape, "invalid low surrogate in \\u escape")
+                }
+                let cp: u32 = 0x10000u32 + ((u1 - 0xd800u32) << 10u32) + (u2 - 0xdc00u32)
+                push_utf8_scalar(mut buf, cp)
+            } else if u1 >= 0xdc00u32 && u1 <= 0xdfffu32 {
+                fail CddlError.new(st.line, st.col, esc_pos, .InvalidEscape, "unpaired low surrogate in \\u escape")
+            } else {
+                push_utf8_scalar(mut buf, u1)
+            }
+        }
+    } else {
+        // RFC 8610 SESC permits escaping any graphic char (e.g. `\.`, `\s`, `\w` in CDDL regexes?
+        // Note: in JSON/CDDL strings, `\\w` is escaped backslash + w; reject unknown escapes per cddl.pest!)
+        fail CddlError.new(st.line, st.col, esc_pos, .InvalidEscape, "invalid escape sequence '\\${byte_hex(e)}'")
+    }
+}
+
+priv fn read_hex4(bytes: [u8], mut st: LexerState, err_pos: u64) -> u32 fails { CddlError } {
+    if st.pos + 4u64 > bytes.len {
+        fail CddlError.new(st.line, st.col, err_pos, .InvalidEscape, "truncated \\uXXXX escape")
+    }
+    let acc: u32 = 0u32
+    for _i in 0u64..4u64 {
+        let h = hex_val(bytes[st.pos])
+        match h {
+            .Some(dv) => {
+                acc = (acc << 4u32) | dv.to_u32()
+                let _ = advance(bytes, mut st)
+            },
+            .None => fail CddlError.new(st.line, st.col, st.pos, .InvalidEscape, "invalid hex digit in \\uXXXX escape"),
+        }
+    }
+    acc
+}
+
+priv fn push_utf8_scalar(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        buf.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        buf.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        buf.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn lex_hex_bstr(
+    bytes: [u8],
+    mut st: LexerState,
+    quote: u8,
+    start: u64,
+    line: u64,
+    col: u64,
+) -> Token fails { CddlError } {
+    let digits: Vec<u8> = Vec.new()
+    while true {
+        if st.pos >= bytes.len {
+            fail CddlError.new(line, col, start, .UnterminatedByteString, "unterminated hex byte string literal")
+        }
+        let b: u8 = advance(bytes, mut st)
+        if b == quote {
+            break
+        }
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        if b == ';' {
+            // RFC 8610 §3.1: comments inside prefixed byte strings are ignored up to newline.
+            while st.pos < bytes.len && bytes[st.pos] != '\n' {
+                let _ = advance(bytes, mut st)
+            }
+            continue
+        }
+        match hex_val(b) {
+            .Some(v) => digits.push(v),
+            .None => fail CddlError.new(st.line, st.col, st.pos - 1u64, .InvalidByteString, "non-hex character in h'...' byte string"),
+        }
+    }
+    if (digits.len() & 1u64) != 0u64 {
+        fail CddlError.new(line, col, start, .InvalidByteString, "odd number of hex digits in h'...' byte string")
+    }
+    let out: Vec<u8> = Vec.with_capacity(digits.len() / 2u64)
+    let i: u64 = 0u64
+    while i < digits.len() {
+        out.push((digits[i] << 4u8) | digits[i + 1u64])
+        i += 2u64
+    }
+    Token {
+        kind: .Bytes { kind: .Hex, data: move out },
+        span: Span { start, end: st.pos, line, col },
+    }
+}
+
+priv fn lex_b64_bstr(
+    bytes: [u8],
+    mut st: LexerState,
+    start: u64,
+    line: u64,
+    col: u64,
+) -> Token fails { CddlError } {
+    let cleaned = std.bytes.Bytes.new()
+    while true {
+        if st.pos >= bytes.len {
+            fail CddlError.new(line, col, start, .UnterminatedByteString, "unterminated base64 byte string literal")
+        }
+        let b: u8 = advance(bytes, mut st)
+        if b == '\'' {
+            break
+        }
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        if b == ';' {
+            while st.pos < bytes.len && bytes[st.pos] != '\n' {
+                let _ = advance(bytes, mut st)
+            }
+            continue
+        }
+        cleaned.push_byte(b)
+    }
+    let decoded = decode_base64_flexible(cleaned.view_of())
+    match decoded {
+        .Some(data) => Token {
+            kind: .Bytes { kind: .Base64, data: move data },
+            span: Span { start, end: st.pos, line, col },
+        },
+        .None => fail CddlError.new(line, col, start, .InvalidByteString, "invalid base64/base64url data in b64'...' literal"),
+    }
+}
+
+/// Decode base64 or base64url bytes (optional `=` padding, rejecting invalid characters or trailing bits).
+pub fn decode_base64_flexible(src: [u8]) -> Option<Vec<u8>> {
+    decode_base64_strict(src, false, false, true)
+}
+
+/// Decode base64/base64url with strict mode flags (internal namespace helper).
+priv fn decode_base64_strict(src: [u8], url_only: bool, std_only: bool, allow_unpadded: bool) -> Option<Vec<u8>> {
+    let n: u64 = src.len
+    let pad: u64 = 0u64
+    let end: u64 = n
+    while end > 0u64 && src[end - 1u64] == '=' {
+        pad += 1u64
+        end -= 1u64
+    }
+    if pad > 2u64 {
+        return .None
+    }
+    if pad > 0u64 && (n & 3u64) != 0u64 {
+        return .None
+    }
+    if !allow_unpadded && (n & 3u64) != 0u64 {
+        return .None
+    }
+    let rem: u64 = end & 3u64
+    if rem == 1u64 {
+        return .None
+    }
+    if pad == 1u64 && rem != 3u64 {
+        return .None
+    }
+    if pad == 2u64 && rem != 2u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity((end / 4u64) * 3u64 + 2u64)
+    let i: u64 = 0u64
+    while i + 4u64 <= end {
+        let a: u64 = b64_sextet(src[i], url_only, std_only)?
+        let b: u64 = b64_sextet(src[i + 1u64], url_only, std_only)?
+        let c: u64 = b64_sextet(src[i + 2u64], url_only, std_only)?
+        let d: u64 = b64_sextet(src[i + 3u64], url_only, std_only)?
+        let v: u64 = (a << 18u64) | (b << 12u64) | (c << 6u64) | d
+        out.push(((v >> 16u64) & 0xffu64).to_u8())
+        out.push(((v >> 8u64) & 0xffu64).to_u8())
+        out.push((v & 0xffu64).to_u8())
+        i += 4u64
+    }
+    if rem == 2u64 {
+        let a: u64 = b64_sextet(src[i], url_only, std_only)?
+        let b: u64 = b64_sextet(src[i + 1u64], url_only, std_only)?
+        if (b & 0x0fu64) != 0u64 {
+            return .None
+        }
+        out.push((((a << 2u64) | (b >> 4u64)) & 0xffu64).to_u8())
+    } else if rem == 3u64 {
+        let a: u64 = b64_sextet(src[i], url_only, std_only)?
+        let b: u64 = b64_sextet(src[i + 1u64], url_only, std_only)?
+        let c: u64 = b64_sextet(src[i + 2u64], url_only, std_only)?
+        if (c & 0x03u64) != 0u64 {
+            return .None
+        }
+        let v: u64 = (a << 10u64) | (b << 4u64) | (c >> 2u64)
+        out.push(((v >> 8u64) & 0xffu64).to_u8())
+        out.push((v & 0xffu64).to_u8())
+    }
+    .Some(move out)
+}
+
+@inline
+priv fn b64_sextet(b: u8, url_only: bool, std_only: bool) -> Option<u64> {
+    if b >= 'A' && b <= 'Z' {
+        .Some((b - 'A').to_u64())
+    } else if b >= 'a' && b <= 'z' {
+        .Some((26u8 + (b - 'a')).to_u64())
+    } else if b >= '0' && b <= '9' {
+        .Some((52u8 + (b - '0')).to_u64())
+    } else if b == '+' {
+        if url_only { .None } else { .Some(62u64) }
+    } else if b == '/' {
+        if url_only { .None } else { .Some(63u64) }
+    } else if b == '-' {
+        if std_only { .None } else { .Some(62u64) }
+    } else if b == '_' {
+        if std_only { .None } else { .Some(63u64) }
+    } else {
+        .None
+    }
+}

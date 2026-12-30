@@ -1,0 +1,193 @@
+/// Structured diagnostic error types for CDDL lexing, parsing, CBOR decoding,
+/// and JSON/CBOR validation.
+namespace cddl
+
+/// Classification of CDDL lexing and parsing failures.
+@derive(Copy, Eq, Show)
+pub enum CddlErrorKind {
+    /// Unexpected character encountered by the lexer.
+    UnexpectedChar,
+    /// Unexpected token encountered by the parser.
+    UnexpectedToken,
+    /// Unexpected end of input.
+    UnexpectedEof,
+    /// Text string literal was not closed before end of input.
+    UnterminatedString,
+    /// Byte string literal was not closed before end of input.
+    UnterminatedByteString,
+    /// Malformed escape sequence inside a string or byte string literal.
+    InvalidEscape,
+    /// Malformed integer, radix literal, float, or hexfloat literal.
+    InvalidNumber,
+    /// Invalid hexadecimal or base64 content inside a byte string literal.
+    InvalidByteString,
+    /// Unknown or malformed control operator after `.`.
+    InvalidControlOperator,
+    /// Malformed `#` major type or CBOR tag expression.
+    InvalidTag,
+    /// Duplicate or conflicting rule definition (`=` after `=`/`/=`/`//=`, or mixing `/=` and `//=`).
+    DuplicateRule,
+    /// Nesting depth exceeded `MAX_DEPTH` (128).
+    MaxDepthExceeded,
+    /// Invalid group entry or member key syntax.
+    InvalidGroupEntry,
+    /// Invalid occurrence indicator (`n*m` with `n > m` or malformed bounds).
+    InvalidOccurrence,
+    /// Input contained ill-formed UTF-8 bytes.
+    InvalidUtf8,
+}
+
+/// Syntax or semantic parse error with exact 1-based line/column and 0-based byte offset.
+@derive(Eq, Show)
+pub struct CddlError {
+    /// 1-based line number where the error occurred.
+    pub line: u64,
+    /// 1-based column (byte offset within line) where the error occurred.
+    pub col: u64,
+    /// 0-based byte offset from the start of input.
+    pub byte_offset: u64,
+    /// Structured error classification.
+    pub kind: CddlErrorKind,
+    /// Human-readable error detail.
+    pub message: str,
+}
+
+/// Construct a new `CddlError`.
+@inline
+pub fn CddlError.new(line: u64, col: u64, byte_offset: u64, kind: CddlErrorKind, move message: str) -> CddlError {
+    CddlError { line, col, byte_offset, kind, message }
+}
+
+/// Render a `CddlError` as a human-readable diagnostic string.
+pub fn CddlError.format(e: CddlError) -> str {
+    "cddl error at ${e.line}:${e.col} (byte ${e.byte_offset}): ${e.message}"
+}
+
+/// Classification of RFC 8949 CBOR decoding failures.
+@derive(Copy, Eq, Show)
+pub enum CborDecodeErrorKind {
+    /// Input ended before a complete CBOR data item was read.
+    UnexpectedEof,
+    /// Reserved additional info value (28, 29, or 30) encountered.
+    ReservedAdditionalInfo,
+    /// Unexpected break stop code (`0xff`) outside an indefinite-length container.
+    UnexpectedBreak,
+    /// Indefinite-length byte/text string chunk had mismatched major type or nested indefinite length.
+    InvalidIndefiniteChunk,
+    /// Simple value encoded in 2-byte form with value < 32 (invalid per RFC 8949 §3.3).
+    InvalidSimpleValue,
+    /// Text string contained ill-formed UTF-8 bytes.
+    InvalidUtf8,
+    /// Container nesting exceeded `MAX_DEPTH` (128).
+    MaxDepthExceeded,
+    /// Extra trailing bytes remained after decoding a single CBOR item.
+    TrailingBytes,
+    /// Indefinite-length integer or tag (major types 0, 1, 6 cannot use AI 31).
+    InvalidIndefiniteMajor,
+}
+
+/// Error returned when decoding RFC 8949 CBOR bytes fails.
+@derive(Eq, Show)
+pub struct CborDecodeError {
+    /// 0-based byte offset where decoding failed.
+    pub byte_offset: u64,
+    /// Structured error classification.
+    pub kind: CborDecodeErrorKind,
+    /// Human-readable error detail.
+    pub message: str,
+}
+
+/// Construct a new `CborDecodeError`.
+@inline
+pub fn CborDecodeError.new(byte_offset: u64, kind: CborDecodeErrorKind, move message: str) -> CborDecodeError {
+    CborDecodeError { byte_offset, kind, message }
+}
+
+/// Render a `CborDecodeError` as a human-readable diagnostic string.
+pub fn CborDecodeError.format(e: CborDecodeError) -> str {
+    "cbor decode error at byte ${e.byte_offset}: ${e.message}"
+}
+
+/// Classification of CDDL validation failures.
+@derive(Copy, Eq, Show)
+pub enum ValidationErrorKind {
+    /// CDDL schema failed to parse.
+    SchemaParseError,
+    /// Input JSON text failed to parse per RFC 8259.
+    JsonParseError,
+    /// Input CBOR bytes failed to decode per RFC 8949.
+    CborDecodeError,
+    /// Schema had no rules or referenced an undefined rule name.
+    UndefinedRule,
+    /// Value did not match the expected prelude or structural type.
+    TypeMismatch,
+    /// Value did not equal the expected literal value.
+    ValueMismatch,
+    /// Numeric value fell outside the required inclusive/exclusive range.
+    RangeViolation,
+    /// `.size` control operator constraint failed.
+    SizeViolation,
+    /// `.bits` control operator constraint failed.
+    BitsViolation,
+    /// `.regexp` / `.pcre` / `.iregexp` pattern did not match the text value.
+    PatternMismatch,
+    /// Regular expression pattern in schema failed to compile.
+    InvalidPattern,
+    /// CBOR major type or tag number did not match.
+    TagMismatch,
+    /// Required map key or member was missing.
+    MissingKey,
+    /// Unmatched map key remained after validating all group entries.
+    UnexpectedKey,
+    /// Group or member occurrence count violated its bounds (`?`, `*`, `+`, `n*m`).
+    OccurrenceMismatch,
+    /// Array element sequence did not match the group specification.
+    ArrayMismatch,
+    /// None of the type choice arms (`/`) matched.
+    ChoiceFailed,
+    /// None of the group choice arms (`//`) matched.
+    GroupChoiceFailed,
+    /// Control operator constraint (`.lt`, `.le`, `.gt`, `.ge`, `.eq`, `.ne`, `.within`, `.and`, `.cbor`, etc.) failed.
+    ControlFailed,
+    /// `~typename` unwrap target did not resolve to a map or array type.
+    UnwrapFailed,
+    /// Generic rule instantiation argument count did not match parameter count.
+    GenericArityMismatch,
+    /// Recursive validation nesting exceeded `MAX_DEPTH` (128).
+    MaxDepthExceeded,
+    /// Array/group backtracking exceeded `MAX_BACKTRACK_STEPS`.
+    BacktrackLimitExceeded,
+}
+
+/// Structured validation failure reporting the JSON/CBOR path (`$.items[2].id`) and rule name.
+@derive(Eq, Show)
+pub struct ValidationError {
+    /// Path to the failing value (e.g. `$`, `$.items[2].id`, `$.reputons[0].rating`).
+    pub path: str,
+    /// Name of the CDDL rule active when validation failed.
+    pub rule: str,
+    /// Structured error classification.
+    pub kind: ValidationErrorKind,
+    /// Human-readable diagnostic explanation.
+    pub message: str,
+}
+
+/// Construct a new `ValidationError`.
+@inline
+pub fn ValidationError.new(
+    move path: str,
+    move rule: str,
+    kind: ValidationErrorKind,
+    move message: str,
+) -> ValidationError {
+    ValidationError { path, rule, kind, message }
+}
+
+/// Render a `ValidationError` as a concise diagnostic string including path and rule.
+pub fn ValidationError.format(e: ValidationError) -> str {
+    if e.rule.is_empty() {
+        "${e.path}: ${e.message}"
+    } else {
+        "${e.path} (rule '${e.rule}'): ${e.message}"
+    }
+}
