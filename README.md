@@ -1,5 +1,9 @@
 # cddl (`Blood-Libs/cddl`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/cddl@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) implementation of **RFC 8610** (Concise Data Definition Language) and **RFC 9165** (Additional Control Operators for CDDL) — lexer, recursive-descent parser, AST, canonical formatter, embedded RFC 8949 CBOR decoder/encoder, and unified JSON/CBOR validator.
 
 - **Pure & Portable:** `caps: []`, **0 `unsafe`**, compatible with native LLVM, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
@@ -106,6 +110,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `serde_json` 1.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`7983423209974635399`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 57-cddl Benchmark Workload (RFC 8610 CDDL Schema Compile + 60-Instance JSON Validation)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.367 ms/call | 6.785 ms/call | **Blood 18.50× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2740 KiB | 4024 KiB | -32% |
+| **Native ELF binary** (stripped release) | 1304.3 KiB | 2367.0 KiB | -45% |
+| **Release build time** (cold) | 8.5s | 25.6s | 3.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.895 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 1120.7 KiB / **419.9 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 743.9 KiB / **322.2 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=0 refused=0` (3.56s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 18.50× faster natively** (`0.367 ms` vs `6.785 ms`) and Blood runs **100% freestanding in WASM32** (`0.895 ms`, `322.2 KiB` `Oz` gz, `0` host imports), whereas `serde_json` 1.0 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -45% native ELF, and -32% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Attribution
 
