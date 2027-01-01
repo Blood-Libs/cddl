@@ -1,0 +1,28 @@
+# cddl (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 8610 CDDL (Concise Data Definition Language) parser, AST, and JSON/CBOR schema validator
+
+- Version: v0.1.0
+- Package name: cddl
+- Install: `blood pkg add github:Blood-Libs/cddl@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/cddl
+- Docs: https://blood-libs.github.io/cddl/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.367 ms vs Rust 6.785 ms (18.50x Rust/Blood)
+- WASM32: Blood 0.895 ms (Rust N/A freestanding)
+- Native ELF: Blood 1304.3 KiB vs Rust 2367.0 KiB (-45%)
+- Peak RSS: Blood 2740 KiB vs Rust 4024 KiB (-32%)
+
+## Modules (7 source files, 8035 LOC, 27 pub fn)
+- `ast.blood` (778 LOC, 2 pub fn, 21 pub types)
+- `cbor_value.blood` (863 LOC, 10 pub fn, 5 pub types)
+- `error.blood` (193 LOC, 0 pub fn, 6 pub types)
+- `lexer.blood` (1056 LOC, 3 pub fn, 2 pub types)
+- `parser.blood` (743 LOC, 2 pub fn, 0 pub types)
+- `prelude.blood` (511 LOC, 7 pub fn, 2 pub types)
+- `validator.blood` (2549 LOC, 3 pub fn, 2 pub types)
